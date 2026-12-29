@@ -58,10 +58,12 @@ const TypeHandler k_handlers[] = {
 
 // Types not in k_handlers but with live handling after saving (refreshing users or cascading in finish_cached): the type is taken from the engine's resource type table,
 // the cache is updated first and then handled. Other registered types (scn, msg, jmap, etc.) leave existing objects unchanged with a cache-only update, so they are not hot reloaded (removed at the user's request on 2026-11-11)
-// RE4R phase 1: the types whose live handling is ported (RE4R's chain is via.motion.ChainResource, used by via.motion.Chain)
+// RE4R phase 1: the types whose live handling is ported (RE4R's chain is via.motion.ChainResource, used by via.motion.Chain).
+// jcns / motbank / sfur are cache-only here (MHWilds scans memory for managed holders instead): their users in the scene are switched through the component setters
 const std::unordered_set<std::string_view> k_cached_live_types_phase1 = {
     "via.render.MeshResource", "via.render.MeshMaterialResource", "via.render.TextureResource", "via.motion.ChainResource",
-    "via.render.MasterMaterialResource"};
+    "via.render.MasterMaterialResource", "via.motion.JointConstraintsResource", "via.dynamics.GpuClothResource", "via.dynamics.GpuCloth2Resource",
+    "via.motion.MotionBankResource", "via.motion.MotionListResource", "via.render.RenderTargetTextureResource", "via.render.ShellFurResource"};
 // MHWilds list (later phases)
 const std::unordered_set<std::string_view> k_cached_live_types_all = {
     "via.UserDataResource",          "via.physics.RequestSetColliderResource", "via.gui.GUIResource",
@@ -240,7 +242,7 @@ bool HotReload::initialize() {
         if (const auto types = ResourceCache::resource_types(); types.empty()) {
             log("Could not read the engine resource type table; no file type is hot reloaded");
         } else {
-            log("Engine resource type table: %zu entries. RE4R port phase 1: mesh/mdf2/tex/chain/mmtr: cache updated and scene components refreshed;%s other types are not handled yet",
+            log("Engine resource type table: %zu entries. mesh/mdf2/tex/chain/mmtr/jcns/gpuc/motbank/motlist/rtex/sfur: cache updated and scene components refreshed;%s other types are not handled yet",
                 types.size(), k_port_user ? " user: fields written to the loaded object after the layout check;" : "");
         }
         if (!k_port_user) {
@@ -570,6 +572,14 @@ static uint32_t reap_retired() {
         }
     }
     return destroyed;
+}
+
+// Whether only the plugin still holds res. A resource waiting in g_retired carries a second plugin reference besides the caller's
+static bool held_only_by_plugin(uintptr_t res) {
+    uintptr_t raw = 0;
+    if (!safe_read_ptr(res + 0x28, raw)) return false;
+    std::lock_guard lock{g_retired_mutex};
+    return (int32_t)(uint32_t)raw <= (g_retired.contains(res) ? 2 : 1);
 }
 
 // When the core unloads: destroy what can be destroyed and hand the rest back to the engine (the game is still using them; they will not be destroyed when they later reach zero on the main thread)
@@ -2196,8 +2206,7 @@ uintptr_t HotReload::refresh_meshes(const std::wstring& path, uintptr_t new_res,
 // ---- Common equipment resources: scene components using them switch to the new resource ----
 // chain2: via.motion.Chain2.set_ChainAsset (the native implementation swaps +0x208 and sets +0x2A8 |= 1; the engine rebuilds the chain from the new resource on its next update)
 // clsp: CollisionShapePresetInfo.set_Resource of via.character.CollisionShapePreset (only stores the pointer), then reset() to apply it
-// gpuc: via.dynamics.GpuCloth.set_Resource (the native implementation tears down the old cloth before swapping +0xB0)
-// rtex: component properties of type RenderTargetTextureResourceHolder (see rtt_properties)
+// gpuc, rtex: component properties of the resource's holder type (see HolderProperty)
 // motlist: MotionBank.set_MotionList on the active motion bank of via.motion.Motion (a runtime via.motion.MotionBank expanded from the motbank);
 //   the motbank resource holds parsed motlist pointers (+0x70 array, +0x78 count; Common.motbank has 42 entries on 1.42.0.3), and motion banks created from the motbank later
 //   would get the old motlist, so old pointers of the same path in the cached motbank and the ones held by components are atomically replaced with the new resource (old resources released later)
@@ -2207,6 +2216,36 @@ uintptr_t holder_resource(const reframework::InvokeRet& r) {
     uintptr_t res = 0;
     if (r.exception_thrown || r.ptr == nullptr || !safe_read_ptr((uintptr_t)r.ptr + OWNER_RESOURCE_OFFSET, res)) return 0;
     return res;
+}
+
+bool is_motlist(uintptr_t res) {
+    ResourceEntry e{};
+    return res != 0 && ResourceCache::read_entry(res, e) && ResourceCache::normalize(e.path).ends_with(L".motlist");
+}
+
+// Array of motlist resources in a motbank resource: pointer, then count. The offset (MHWilds +0x70) is found by content: every non-null element must be a motlist
+bool motbank_lists(uintptr_t motbank, uintptr_t& lists, uint32_t& count) {
+    static uintptr_t offset = 0;
+    const auto read_at = [&](uintptr_t off) {
+        uint32_t valid = 0;
+        if (!safe_read_ptr(motbank + off, lists) || lists < 0x10000 || (lists & 7) != 0 || !read_u32(motbank + off + 8, count) || count == 0 || count > 4096) return false;
+        for (uint32_t k = 0; k < count; ++k) {
+            uintptr_t r = 0;
+            if (!safe_read_ptr(lists + 8ull * k, r)) return false;
+            if (r == 0) continue;
+            if (!is_motlist(r)) return false;
+            ++valid;
+        }
+        return valid > 0;
+    };
+    if (offset != 0) return read_at(offset);
+    for (uintptr_t off = 0x40; off <= 0xC0; off += 8) {
+        if (!read_at(off)) continue;
+        offset = off;
+        log("  Motion bank files: motlist array at +0x%llx", (unsigned long long)off);
+        return true;
+    }
+    return false;
 }
 
 // Properties holding some resource type: on the type, get_X() returns that resource's holder (or a base class, e.g. SkeletonResourceHolder for FbxSkeletonResourceHolder)
@@ -2236,6 +2275,8 @@ const std::pair<std::string_view, const char*> k_property_types[] = {
     {"via.motion.JointConstraintsResource", "via.motion.JointConstraintsResourceHolder"},
     {"via.motion.FbxSkeletonResource", "via.motion.FbxSkeletonResourceHolder"},
     {"via.motion.MotionBankResource", "via.motion.MotionBankResourceHolder"},
+    {"via.dynamics.GpuClothResource", "via.dynamics.GpuClothResourceHolder"},
+    {"via.dynamics.GpuCloth2Resource", "via.dynamics.GpuCloth2ResourceHolder"},
 };
 
 bool holder_property_type(std::string_view type) {
@@ -2319,6 +2360,31 @@ void warm_property_index() {
 const PropertyIndex& property_index() {
     return property_index_future().get();
 }
+
+// Log once which component properties the index found, so a type without any shows up after a game update
+void log_property_index() {
+    static bool done = false;
+    if (done || property_index_future().wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    done = true;
+    const auto& idx = property_index();
+    std::string s{};
+    for (const auto& [type, holder] : k_property_types) {
+        const auto it = idx.props.find(holder);
+        s += (s.empty() ? "" : ", ") + std::string{type.substr(type.rfind('.') + 1)} + " " + std::to_string(it == idx.props.end() ? 0 : it->second.size());
+    }
+    log("Component properties per resource type: %s", s.c_str());
+#ifdef FILE_HOTRELOAD_VERBOSE
+    for (const auto ext : {L"jcns", L"gpuc", L"motbank", L"motlist", L"rtex", L"sfur"}) {
+        const auto type = ResourceCache::resource_type_for_ext(ext);
+        log("  .%s: %s", narrow(ext).c_str(), type.empty() ? "not registered" : type.c_str());
+    }
+    for (const auto& [_, holder] : k_property_types) {
+        const auto it = idx.props.find(holder);
+        if (it == idx.props.end()) continue;
+        for (const auto& p : it->second) log("  %s: %s.%s", holder, p.owner.c_str(), p.set->get_name());
+    }
+#endif
+}
 }
 
 uint32_t HotReload::refresh_components(const Job& j) {
@@ -2326,10 +2392,9 @@ uint32_t HotReload::refresh_components(const Job& j) {
     const bool chain = type == "via.motion.Chain2Resource";
     const bool re4_chain = type == "via.motion.ChainResource";
     const bool clsp = type == "via.character.CollisionShapePresetResource";
-    const bool cloth = type == "via.dynamics.GpuCloth2Resource" || type == "via.dynamics.GpuClothResource";
     const bool motlist = type == "via.motion.MotionListResource";
     const bool by_property = holder_property_type(type);
-    if (!chain && !re4_chain && !clsp && !cloth && !motlist && !by_property) return 0;
+    if (!chain && !re4_chain && !clsp && !motlist && !by_property) return 0;
     const auto& api = API::get();
     const auto tdb = api->tdb();
     const auto vm = api->get_vm_context();
@@ -2407,15 +2472,6 @@ uint32_t HotReload::refresh_components(const Job& j) {
             reset->invoke(c, no_args);
             ++refreshed;
         }
-    } else if (cloth) {
-        what = "cloth (GpuCloth)";
-        static const auto get = tdb->find_method("via.dynamics.GpuCloth", "get_Resource");
-        static const auto set = tdb->find_method("via.dynamics.GpuCloth", "set_Resource(via.dynamics.GpuClothResourceHolder)");
-        if (!get || !set) return 0;
-        for (auto c : components("via.dynamics.GpuCloth")) {
-            if (!matches(holder_resource(get->invoke(c, no_args)))) continue;
-            if (auto h = new_holder(); h && !set->invoke(c, {h}).exception_thrown) ++refreshed;
-        }
     } else if (by_property) {
         // Counted per property owner type; the log lists type names and counts
         std::map<std::string, uint32_t> by_owner{};
@@ -2455,10 +2511,16 @@ uint32_t HotReload::refresh_components(const Job& j) {
     } else {
         what = "motions (Motion library)";
         static const auto count_m = tdb->find_method("via.motion.Motion", "getActiveMotionBankCount");
-        static const auto bank_m = tdb->find_method("via.motion.Motion", "getActiveMotionBank(System.UInt32)");
+        static const auto bank_m = [&] {
+            auto m = tdb->find_method("via.motion.Motion", "getActiveMotionBank(System.UInt32)");
+            return m ? m : tdb->find_method("via.motion.Motion", "getActiveMotionBank(System.Int32)");
+        }();
         static const auto get = tdb->find_method("via.motion.MotionBank", "get_MotionList");
         static const auto set = tdb->find_method("via.motion.MotionBank", "set_MotionList(via.motion.MotionListBaseResourceHolder)");
-        if (!count_m || !bank_m || !get || !set) return 0;
+        if (!count_m || !bank_m || !get || !set) {
+            log_disabled("  via.motion.Motion / via.motion.MotionBank methods not found, motions in use are not refreshed");
+            return 0;
+        }
         for (auto c : components("via.motion.Motion")) {
             const auto n = count_m->invoke(c, no_args).dword;
             bool touched = false;
@@ -2471,8 +2533,6 @@ uint32_t HotReload::refresh_components(const Job& j) {
             refreshed += touched ? 1 : 0;
         }
         // motlist pointers in the motbank
-        constexpr uintptr_t MOTBANK_LISTS = 0x70;
-        constexpr uintptr_t MOTBANK_LIST_COUNT = 0x78;
         static const auto main_bank = tdb->find_method("via.motion.Motion", "get_MotionBankAsset");
         static const auto dyn_count = tdb->find_method("via.motion.Motion", "getDynamicMotionBankCount");
         static const auto dyn_bank = tdb->find_method("via.motion.Motion", "getDynamicMotionBank(System.Int32)");
@@ -2492,7 +2552,7 @@ uint32_t HotReload::refresh_components(const Job& j) {
         for (const auto mb : motbanks) {
             uintptr_t lists = 0;
             uint32_t n = 0;
-            if (!safe_read_ptr(mb + MOTBANK_LISTS, lists) || lists == 0 || !read_u32(mb + MOTBANK_LIST_COUNT, n) || n == 0 || n > 4096) continue;
+            if (!motbank_lists(mb, lists, n)) continue;
             bool hit = false;
             for (uint32_t k = 0; k < n; ++k) {
                 uintptr_t r = 0;
@@ -2523,9 +2583,43 @@ uint32_t HotReload::refresh_components(const Job& j) {
 // and track bindings are built from the mot layout at that time; only repointing the action object to the new mot reads wrong data through the old bindings (abnormal values). When the new file has the same structure (only keyframe values changed)
 // the data is written into the old buffer in place, taking effect immediately for playing actions and for mirror motlists referencing it
 namespace {
-constexpr uintptr_t MOTLIST_BUFFER = 0x60;   // motlist resource: file buffer (the engine rewrites in-file offsets to absolute pointers when loading)
-constexpr uintptr_t MOTLIST_BASE_RES = 0x98; // Base motlist resource referenced by a mirror motlist (e.g. plc_BaseMove_Mir)
-constexpr uintptr_t RESOURCE_REFCOUNT = 0x28;
+constexpr uintptr_t MOTLIST_BUFFER = 0x60;   // mot resource: file buffer (the engine rewrites in-file offsets to absolute pointers when loading)
+
+// Same buffer of a motlist resource. The offset (MHWilds +0x60) is found by the file magic "mlst" at buffer +4; 0 if not found
+uintptr_t motlist_buffer(uintptr_t res) {
+    constexpr uint32_t MLST = 0x74736C6D;
+    static uintptr_t offset = 0;
+    const auto read_at = [&](uintptr_t off) -> uintptr_t {
+        uintptr_t buf = 0;
+        uint32_t magic = 0;
+        return safe_read_ptr(res + off, buf) && buf >= 0x10000 && (buf & 7) == 0 && read_u32(buf + 4, magic) && magic == MLST ? buf : 0;
+    };
+    if (offset != 0) return read_at(offset);
+    for (uintptr_t off = 0x40; off <= 0xC0; off += 8) {
+        if (const auto buf = read_at(off); buf != 0) {
+            offset = off;
+            log("  Motion list files: file buffer at +0x%llx", (unsigned long long)off);
+            return buf;
+        }
+    }
+    return 0;
+}
+
+// Base motlist resource referenced by a mirror motlist (e.g. plc_BaseMove_Mir), found by content (MHWilds +0x98); 0 if it has none
+uintptr_t motlist_base(uintptr_t res, uintptr_t vtable) {
+    for (uintptr_t off = 0x40; off <= 0xC0; off += 8) {
+        uintptr_t p = 0, vt = 0;
+        if (safe_read_ptr(res + off, p) && p >= 0x10000 && (p & 7) == 0 && p != res && safe_read_ptr(p, vt) && vt == vtable && is_motlist(p)) return p;
+    }
+    return 0;
+}
+
+// File size each motlist resource was loaded from, for resources loaded by the plugin (a loaded resource does not record it). In-place writes need the old size to stay inside the old buffer
+struct MotlistFile {
+    std::wstring key;
+    size_t size;
+};
+std::unordered_map<uintptr_t, MotlistFile> g_motlist_files{};
 
 // The u32 at 0x10 before the buffer is the allocation block size (in 16-byte units, including the 0x20-byte block header; a 10034384-byte file measured 0x991CF). Returns 0 if unreadable
 size_t heap_block_capacity(uintptr_t buf) {
@@ -2595,8 +2689,7 @@ bool HotReload::update_mot_versions(const Job& j) {
     auto res_api = API::get()->sdk()->resource;
     auto& olds = m_motlist_old[ResourceCache::normalize(j.path)];
     std::erase_if(olds, [&](uintptr_t r) {
-        uint32_t refs = 0;
-        if (r != j.new_res && read_u32(r + RESOURCE_REFCOUNT, refs) && (int32_t)refs > 1) return false;
+        if (r != j.new_res && !held_only_by_plugin(r)) return false;
         release_resource(r);
         return true;
     });
@@ -2666,8 +2759,8 @@ void HotReload::update_motlist_versions(const Job& j) {
     auto& olds = m_motlist_old[ResourceCache::normalize(j.path)];
     // Old versions only the plugin still holds: no action uses them anymore, release
     std::erase_if(olds, [&](uintptr_t r) {
-        uint32_t refs = 0;
-        if (r != j.new_res && read_u32(r + RESOURCE_REFCOUNT, refs) && (int32_t)refs > 1) return false;
+        if (r != j.new_res && !held_only_by_plugin(r)) return false;
+        g_motlist_files.erase(r);
         release_resource(r);
         return true;
     });
@@ -2678,9 +2771,11 @@ void HotReload::update_motlist_versions(const Job& j) {
     const auto motlists = ResourceCache::list(L".motlist", 1000000);
     std::vector<uintptr_t> found{j.old_res, j.extra_old};
     for (const auto& e : motlists) {
-        uintptr_t vt = 0, base = 0;
+        uintptr_t vt = 0;
         ResourceEntry be{};
-        if (!safe_read_ptr(e.resource, vt) || vt != vtable || !safe_read_ptr(e.resource + MOTLIST_BASE_RES, base) || base == 0) continue;
+        if (!safe_read_ptr(e.resource, vt) || vt != vtable) continue;
+        const auto base = motlist_base(e.resource, vtable);
+        if (base == 0) continue;
         if (ResourceCache::read_entry(base, be) && ResourceCache::normalize(be.path) == key) found.push_back(base);
     }
     for (const auto r : found) {
@@ -2702,28 +2797,33 @@ void HotReload::update_motlist_versions(const Job& j) {
     }
     const uint8_t* prev_ptr = prev.empty() ? nullptr : prev.data();
     const size_t prev_size = prev.size();
-    if (olds.empty()) return;
-    uintptr_t nb = 0;
-    if (data.empty() || !safe_read_ptr(j.new_res + MOTLIST_BUFFER, nb) || nb == 0) return;
-    const auto cap = heap_block_capacity(nb);
     const auto size = data.size();
+    g_motlist_files[j.new_res] = {key, size};
+    if (olds.empty()) return;
+    const auto nb = data.empty() ? 0 : motlist_buffer(j.new_res);
+    if (nb == 0) {
+        log("  Motion data of the new file could not be read; motions currently playing use the new file after they restart");
+        return;
+    }
     uint32_t updated = 0, values = 0;
     std::unordered_set<uintptr_t> changed{};
     for (const auto r : olds) {
-        uintptr_t ob = 0;
-        if (!safe_read_ptr(r + MOTLIST_BUFFER, ob) || ob == 0 || ob == nb) continue;
-        if (cap == 0 || heap_block_capacity(ob) != cap || size > cap || !vq_readable(ob, size) || !vq_readable(nb, size)) {
+        const auto ob = motlist_buffer(r);
+        if (ob == 0 || ob == nb) continue;
+        const auto known = g_motlist_files.find(r);
+        if (prev_ptr == nullptr || known == g_motlist_files.end() || known->second.key != key || known->second.size != size || !vq_readable(ob, size) ||
+            !vq_readable(nb, size)) {
             changed.insert(r);
             continue;
         }
         uint32_t mismatch = 0, diffs = 0;
-        if (inplace_seh(data.data(), size, prev_ptr, prev_size, ob, nb, cap, false, mismatch, diffs) != 0 || mismatch != 0) {
+        if (inplace_seh(data.data(), size, prev_ptr, prev_size, ob, nb, size, false, mismatch, diffs) != 0 || mismatch != 0) {
             changed.insert(r);
             continue;
         }
         if (diffs == 0) continue;
         mismatch = diffs = 0;
-        if (const auto code = inplace_seh(data.data(), size, prev_ptr, prev_size, ob, nb, cap, true, mismatch, diffs); code != 0) {
+        if (const auto code = inplace_seh(data.data(), size, prev_ptr, prev_size, ob, nb, size, true, mismatch, diffs); code != 0) {
             log("  Error while updating old data in use in place (exception 0x%08lX)", code);
             continue;
         }
@@ -2732,13 +2832,13 @@ void HotReload::update_motlist_versions(const Job& j) {
     }
     if (updated > 0) log("  Old data in use: %u copies updated in place (%u places); motions currently playing take effect immediately", updated, values);
     if (changed.empty()) return;
-    log("  File structure changed (tracks, key counts, etc.); motions currently playing use the new file after they restart");
+    log("  Motions currently playing use the new file after they restart (first save of this file this session, or its structure changed)");
     // Mirror motlists referencing the old version: their action objects are copied from the base motlist and still point to the old data, so reload them too (they pick up the new base motlist by path)
     std::vector<std::wstring> paths{};
     for (const auto& e : motlists) {
-        uintptr_t vt = 0, base = 0;
+        uintptr_t vt = 0;
         if (e.resource == j.new_res || !safe_read_ptr(e.resource, vt) || vt != vtable) continue;
-        if (!safe_read_ptr(e.resource + MOTLIST_BASE_RES, base) || !changed.contains(base)) continue;
+        if (!changed.contains(motlist_base(e.resource, vtable))) continue;
         if (std::find(paths.begin(), paths.end(), e.path) == paths.end()) paths.push_back(e.path);
     }
     for (const auto& p : paths) enqueue(p, j.handler, L"dependency " + j.path);
@@ -3053,8 +3153,7 @@ void HotReload::finish_cached(const Job& j) {
     const bool refresh = is_mdf2 || type == "via.render.MeshResource";
     // mdf2/mesh refresh scene meshes; textures replace the textures in scene meshes slot by slot, mmtr refreshes through the cascaded mdf2 reload; other types only affect later loads
     const bool component_live = type == "via.motion.Chain2Resource" || type == "via.motion.ChainResource" || type == "via.character.CollisionShapePresetResource" ||
-                                type == "via.dynamics.GpuCloth2Resource" || type == "via.dynamics.GpuClothResource" ||
-                                type == "via.motion.MotionListResource" || type == "via.render.RenderTargetTextureResource" || type == "via.motion.SkeletonResource";
+                                type == "via.motion.MotionListResource" || type == "via.motion.SkeletonResource" || holder_property_type(type);
     const bool live = refresh || component_live || type == "via.render.TextureResource" || type == "via.render.MasterMaterialResource" ||
                       type == "via.motion.MotionResource" || type == "via.gui.GUIResource" || type == "via.physics.RequestSetColliderResource";
     log("  %s: cache updated (%s); later loads and spawns use the new file%s%s%s%s", narrow(j.path).c_str(), j.handler->resource_type,
@@ -3496,6 +3595,7 @@ void HotReload::frame_body() {
         }
     }
     merge_user_snapshot();
+    log_property_index();
     ++m_frame;
     m_main_thread = GetCurrentThreadId();
 
