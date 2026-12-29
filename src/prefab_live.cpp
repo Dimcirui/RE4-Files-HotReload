@@ -3985,6 +3985,7 @@ void reset_after_write(uintptr_t comp, API::TypeDefinition* td, const std::strin
 
 // Native components held by game code (a managed object other than scene objects holds a reference to them): not rebuilt; file-changed parameters are written in place (determined by the caller's reference scan)
 const std::unordered_set<uintptr_t>* g_in_place{};
+std::unordered_set<uintptr_t> g_force_rebuild{};
 
 // ---- Keeping runtime values after rebuilds ----
 // Rebuilt components are initialized from the file. When a property's runtime value before the rebuild differs from its value after initialization and the file did not change the property (old/new copies the same), the runtime value is written back with the setter
@@ -5697,6 +5698,18 @@ std::string PrefabLive::component_label(uintptr_t comp) {
     return name + ":" + (td ? name_of(td) : std::string{"?"});
 }
 
+void PrefabLive::force_rebuild(uintptr_t comp, bool on) {
+    if (on) {
+        g_force_rebuild.insert(comp);
+    } else {
+        g_force_rebuild.erase(comp);
+    }
+}
+
+bool PrefabLive::rebuild_forced(uintptr_t comp) {
+    return g_force_rebuild.contains(comp);
+}
+
 std::vector<uintptr_t> PrefabLive::rebuild_candidates(uintptr_t old_res, uintptr_t new_res) {
     std::vector<uintptr_t> out{};
     try {
@@ -5724,7 +5737,7 @@ std::vector<uintptr_t> PrefabLive::rebuild_candidates(uintptr_t old_res, uintptr
                     const int oi = find_component(oit->second->components, td, occ);
                     const int li = find_component(comps, td, occ);
                     if (oi < 0 || li < 0) continue;
-                    if (!same_full_data(old_walk, oit->second->component_slots[oi], new_walk, ngo.component_slots[ci])) out.push_back(comps[li]);
+                    if (g_force_rebuild.contains(comps[li]) || !same_full_data(old_walk, oit->second->component_slots[oi], new_walk, ngo.component_slots[ci])) out.push_back(comps[li]);
                 }
             }
         }
@@ -5796,6 +5809,9 @@ std::unordered_map<uintptr_t, std::vector<std::string>> PrefabLive::held_by_code
             // The secondary animation list of via.motion.Motion (+0x188, entries start with a SecondaryAnimation*) is an exception: after a rebuild, when attaching the new component the list entries are repointed to it
             // and Motion.restartSecondary is called (find_ref_slots / patch_raw), so it does not count as held. Lists of other holders cannot be re-registered and are still treated as held
             if (!owned) {
+                // No component keeps a list of GPU cloth, and the element size is only an estimate: for a character's cloth the area estimated for the Ragdoll's joint arrays (48 bytes per joint)
+                // reached into unrelated memory
+                if (const auto ctd = safe_type_of(comp); ctd != nullptr && is_a(ctd, "via.dynamics.GpuCloth")) continue;
                 uintptr_t holder = 0;
                 try {
                     holder = native_array_holder(comp, slot, map, arrays);
@@ -5813,6 +5829,9 @@ std::unordered_map<uintptr_t, std::vector<std::string>> PrefabLive::held_by_code
             if (owner == 0 || owner == comp || !safe_read_i32(owner + 8, refs) || refs <= 0) continue;
             const auto td = safe_type_of(owner);
             if (td == nullptr || scene_type(td)) continue;
+            // The game's list of the character's GPU cloth: a plain list, repointed to the new component after the rebuild like any managed reference (find_ref_slots).
+            // The cloth must be rebuilt: its link to the mesh is only made when it is created
+            if (td->get_full_name() == "via.dynamics.GpuCloth[]") continue;
             names.insert(td->get_full_name());
         }
         if (!names.empty()) out[comp].assign(names.begin(), names.end());
@@ -6109,7 +6128,7 @@ static LiveApplyResult apply_impl(uintptr_t old_res, uintptr_t new_res, bool ver
                 const int ns = p.ngo->component_slots[ci];
                 const int os = p.ogo->component_slots[p.old_index[ci]];
                 if (!direct) continue; // Split failed: native components cannot be compared
-                const bool same = same_full_data(old_walk, os, new_walk, ns);
+                const bool same = !g_force_rebuild.contains(p.live_comps[ci]) && same_full_data(old_walk, os, new_walk, ns);
                 if (!same) mark_rebuild(pi, ci, "file data changed");
             }
         }

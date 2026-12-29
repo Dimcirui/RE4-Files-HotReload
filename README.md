@@ -11,7 +11,7 @@ Ported from [MHWS-Files-HotReload](https://github.com/AleksKavil/MHWS-Files-HotR
 | Type | Effect after saving |
 |---|---|
 | mesh, mdf2, tex, mmtr | Meshes and materials using them in the scene switch to the new file |
-| chain, jcns, gpuc | Physics chains, joint constraints and cloth using it switch to the new file. Cloth is switched off while the mesh has other bones than the gpuc was made for |
+| chain, jcns, gpuc | Physics chains, joint constraints and cloth using it switch to the new file. Cloth is rebuilt when a mesh with other bones or a gpuc of another structure comes in, and switched off while the two do not match |
 | motlist, motbank | Characters and weapons using it switch to the new file; motions use it from the next time they start |
 | rtex, sfur | Components using it switch to the new file. Fur parameters are also stored in the pfb: change them there too, or the old values return when the character is loaded again |
 | efx, uvs | Effects using it switch to the new file, and the ones playing restart. A changed uvs reaches the effects whose efx is also under `natives` |

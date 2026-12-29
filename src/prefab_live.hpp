@@ -145,6 +145,9 @@ public:
     static std::string type_name(const void* td);
     // Main thread, scene not modified: existing native components (objects in scene instances) whose file data changed and that the rules would rebuild
     static std::vector<uintptr_t> rebuild_candidates(uintptr_t old_res, uintptr_t new_res);
+    // Components to rebuild at the next reload of their .pfb even if their file data is unchanged (GPU cloth whose mesh or .gpuc was replaced)
+    static void force_rebuild(uintptr_t comp, bool on);
+    static bool rebuild_forced(uintptr_t comp);
     // Background thread: components in the memory scan results held by game code (a live managed object other than scene objects points to them with a counted reference) -> holder type name
     static std::unordered_map<uintptr_t, std::vector<std::string>> held_by_code(const std::unordered_map<uintptr_t, std::vector<uintptr_t>>& found);
     // Swap the content of two PrefabResources (data, dependent resources, userdata); the resource objects themselves stay the same.

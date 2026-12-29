@@ -1069,6 +1069,8 @@ static std::string join_owners(const std::vector<std::string>& owners) {
     return who;
 }
 
+constexpr uint64_t CLOTH_ENABLE_DELAY = 10; // Frames: the joints of the new mesh are built in the frame after the switch
+
 void HotReload::finish_jobs(std::vector<Job>& jobs) {
     // 0. pfb: existing native components whose data changed are first written in place property by property (no memory scan; visible about one or two frames after saving);
     //    then holders are checked in the background, and those not held by game code are still rebuilt from the new file (see step 1 and the handling of m_plans in on_frame).
@@ -1077,6 +1079,10 @@ void HotReload::finish_jobs(std::vector<Job>& jobs) {
     for (auto& j : jobs) {
         if (!m_cfg.live_params || !j.handler->live_params || j.planned) continue;
         const auto candidates = PrefabLive::rebuild_candidates(j.old_res, j.new_res);
+        // GPU cloth stays off until it is rebuilt: the in-place write may set another .gpuc
+        for (const auto c : candidates) {
+            if (PrefabLive::type_name(PrefabLive::type_handle(c)) == "via.dynamics.GpuCloth") hold_cloth((API::ManagedObject*)c).enable_at = m_frame + CLOTH_ENABLE_DELAY;
+        }
         if (!candidates.empty()) j.in_place = std::make_shared<std::unordered_set<uintptr_t>>(candidates.begin(), candidates.end());
     }
     // 1. Do the immediately visible part first: refresh effects, live parameters, cascades
@@ -2002,29 +2008,62 @@ static bool is_effect_mesh(API::ManagedObject* mesh) {
 }
 
 // ---- GPU cloth on a switched mesh ----
-// A .gpuc refers to the bones it drives by their numbers in the bone table of the mesh it was made for, and the simulation writes those bones' matrices in video memory. On a mesh with
-// another bone table it writes matrices of other bones, also those of other parts of the character (measured 2026-12-29, one cloth mod switched to another mod: face, hair, upper body
-// or an arm explodes at random while every joint read on the CPU is correct; switching the component off restores the picture at once)
+// A .gpuc refers to the bones or vertices it drives by their numbers in the mesh it was made for, and the simulation writes them in video memory. On another mesh it writes other bones,
+// also those of other parts of the character (measured 2026-12-29, one cloth mod switched to another mod: face, hair, upper body or an arm explodes at random while every joint read on
+// the CPU is correct; switching the component off restores the picture at once).
+// The component links its buffers to the mesh and the .gpuc when it is created. After a .gpuc of another layout is set (bones driven -> vertices driven), reset(), bind(), setting the file
+// again or switching the component, the mesh or the skinning off and on do not repair it: the body flickers or explodes, and the game can crash right after the component is switched on.
+// Such a component stays off until it is rebuilt from its .pfb
 namespace {
 bool safe_read_bytes(uintptr_t addr, void* out, size_t size); // Defined with the skeleton update below
+uintptr_t holder_resource(const reframework::InvokeRet& r);
 
 constexpr const char* k_cloth_types[] = {"via.dynamics.GpuCloth", "via.dynamics.GpuCloth2"};
-constexpr uint64_t CLOTH_ENABLE_DELAY = 10;     // Frames: the joints of the new mesh are built in the frame after the switch
+constexpr uint64_t CLOTH_CHECK_FRAMES = 10;     // Interval of the checks while a component is waiting
 constexpr uint64_t CLOTH_PAIR_MS = 10000;       // A .gpuc reloaded this long before the mesh belongs to it (both exported or installed together)
+constexpr uint64_t CLOTH_REBUILD_MS = 15000;    // The queued .pfb should have rebuilt the component by then
 
-// File of a loaded .mesh: resource +0x168 (RE4R), checked by its magic
-uintptr_t mesh_file(uintptr_t res) {
-    constexpr uintptr_t MESH_DATA = 0x168;
-    constexpr uint32_t MESH = 0x4853454D;
+// File of a loaded resource, checked by its magic: .mesh +0x168, .gpuc +0x50 (RE4R)
+uintptr_t loaded_file(uintptr_t res, uintptr_t offset, uint32_t magic) {
     uintptr_t file = 0;
-    uint32_t magic = 0;
-    return safe_read_ptr(res + MESH_DATA, file) && file >= 0x10000 && read_u32(file, magic) && magic == MESH ? file : 0;
+    uint32_t m = 0;
+    return res != 0 && safe_read_ptr(res + offset, file) && file >= 0x10000 && read_u32(file, m) && m == magic ? file : 0;
 }
 
-// Hash of the bone table of a mesh: number of bones, parents and the list of weighted bones; 0 if it cannot be read.
-// File +0x68 -> bone count, weighted bone count, +0x10 -> bones (16 bytes each, parent number at +2), +0x30 weighted bone list (u16)
-uint64_t mesh_bone_signature(uintptr_t res) {
-    const auto file = mesh_file(res);
+uint64_t hash_bytes(uint64_t h, const void* data, size_t size) {
+    for (size_t i = 0; i < size; ++i) h = (h ^ ((const uint8_t*)data)[i]) * 1099511628211ull;
+    return h;
+}
+
+struct GpucHeader {
+    uint32_t magic;
+    uint32_t counts[12]; // Particles, triangles, constraints ...; [10]: driven bones or vertices
+};
+
+bool read_gpuc_header(uintptr_t res, GpucHeader& h) {
+    constexpr uint32_t GCLO = 0x4F4C4347;
+    const auto file = loaded_file(res, 0x50, GCLO);
+    return file != 0 && safe_read_bytes(file, &h, sizeof(h));
+}
+
+// Hash of the counts that size the buffers of the component; 0 if they cannot be read
+uint64_t gpuc_layout(uintptr_t res) {
+    GpucHeader h{};
+    if (!read_gpuc_header(res, h)) return 0;
+    const auto v = hash_bytes(14695981039346656037ull, h.counts, sizeof(h.counts));
+    return v != 0 ? v : 1;
+}
+
+uintptr_t cloth_resource(API::ManagedObject* cloth) {
+    static const auto get = API::get()->tdb()->find_method("via.dynamics.GpuCloth", "get_Resource");
+    return get != nullptr ? holder_resource(get->invoke(cloth, std::vector<void*>{})) : 0;
+}
+
+// Hash of what a .gpuc refers to in a mesh: number of bones, parents and the list of weighted bones, and the size of the vertex buffer if the .gpuc drives vertices; 0 if it cannot be read.
+// File +0x68 -> bone count, weighted bone count, +0x10 -> bones (16 bytes each, parent number at +2), +0x30 weighted bone list (u16); file +0x48 -> buffer header, +0x18 vertex buffer size
+uint64_t mesh_signature(uintptr_t res, uintptr_t gpuc) {
+    constexpr uint32_t MESH = 0x4853454D;
+    const auto file = loaded_file(res, 0x168, MESH);
     uintptr_t table = 0, bones = 0;
     uint32_t count = 0, weighted = 0;
     if (file == 0 || !safe_read_ptr(file + 0x68, table) || table < 0x10000 || !read_u32(table, count) || !read_u32(table + 4, weighted) || count == 0 || count > 4096 ||
@@ -2035,16 +2074,14 @@ uint64_t mesh_bone_signature(uintptr_t res) {
     std::vector<uint8_t> list((size_t)weighted * 2);
     if (!safe_read_bytes(bones, data.data(), data.size()) || (!list.empty() && !safe_read_bytes(table + 0x30, list.data(), list.size()))) return 0;
     uint64_t h = 14695981039346656037ull;
-    const auto add = [&](uint8_t b) { h = (h ^ b) * 1099511628211ull; };
-    for (uint32_t i = 0; i < count; ++i) {
-        add(data[i * 16 + 2]);
-        add(data[i * 16 + 3]);
-    }
-    for (const auto b : list) add(b);
-    for (int i = 0; i < 4; ++i) {
-        add((uint8_t)(count >> (8 * i)));
-        add((uint8_t)(weighted >> (8 * i)));
-    }
+    for (uint32_t i = 0; i < count; ++i) h = hash_bytes(h, &data[i * 16 + 2], 2);
+    h = hash_bytes(h, list.data(), list.size());
+    h = hash_bytes(h, &count, 4);
+    h = hash_bytes(h, &weighted, 4);
+    GpucHeader g{};
+    uintptr_t buffers = 0;
+    uint32_t size = 0;
+    if (read_gpuc_header(gpuc, g) && g.counts[10] > weighted && safe_read_ptr(file + 0x48, buffers) && buffers >= 0x10000 && read_u32(buffers + 0x18, size)) h = hash_bytes(h, &size, 4);
     return h != 0 ? h : 1;
 }
 
@@ -2057,9 +2094,30 @@ void set_cloth_enabled(API::ManagedObject* cloth, bool on) {
     static const auto set = API::get()->tdb()->find_method("via.dynamics.GpuCloth", "set_Enabled");
     if (set != nullptr) set->invoke(cloth, {(void*)(uintptr_t)(on ? 1 : 0)});
 }
+
+uintptr_t cloth_object(API::ManagedObject* cloth) {
+    uintptr_t go = 0;
+    return safe_read_ptr((uintptr_t)cloth + 0x10, go) ? go : 0;
+}
 } // namespace
 
-// Returns the number of cloth components switched off. go had its mesh switched from old_res to new_res
+// Switches a cloth component off until update_cloth decides
+HotReload::ClothOff& HotReload::hold_cloth(API::ManagedObject* cloth) {
+    for (auto& c : m_cloth_off) {
+        if (c.cloth == cloth) return c;
+    }
+    cloth->add_ref();
+    ClothOff c{};
+    c.cloth = cloth;
+    c.go = cloth_object(cloth);
+    c.layout = gpuc_layout(cloth_resource(cloth));
+    c.want = cloth_enabled(cloth);
+    if (c.want) set_cloth_enabled(cloth, false);
+    m_cloth_off.push_back(c);
+    return m_cloth_off.back();
+}
+
+// Returns the number of cloth components switched off for lack of a matching .gpuc. go had its mesh switched from old_res to new_res
 uint32_t HotReload::pair_cloth(API::ManagedObject* go, uintptr_t old_res, uintptr_t new_res) {
     const auto& api = API::get();
     static const auto get_component = api->tdb()->find_method("via.GameObject", "getComponent(System.Type)");
@@ -2069,20 +2127,23 @@ uint32_t HotReload::pair_cloth(API::ManagedObject* go, uintptr_t old_res, uintpt
         const auto t = api->typeof(name);
         const auto cloth = t ? get_component->call<API::ManagedObject*>(api->get_vm_context(), go, t) : nullptr;
         if (cloth == nullptr) continue;
-        const auto was = mesh_bone_signature(old_res), now = mesh_bone_signature(new_res);
+        const auto gpuc = cloth_resource(cloth);
+        const auto was = mesh_signature(old_res, gpuc), now = mesh_signature(new_res, gpuc);
         if (was == 0 || now == 0) continue;
         const auto it = std::find_if(m_cloth_off.begin(), m_cloth_off.end(), [&](const ClothOff& c) { return c.cloth == cloth; });
-        if (it != m_cloth_off.end()) {
-            it->enable_at = now == it->signature ? m_frame + CLOTH_ENABLE_DELAY : 0;
+        const auto known = it != m_cloth_off.end() ? it->signature : 0;
+        if (known != 0 && now == known) {
+            it->enable_at = m_frame + CLOTH_ENABLE_DELAY;
             continue;
         }
-        if (was == now || !cloth_enabled(cloth)) continue;
-        cloth->add_ref();
-        set_cloth_enabled(cloth, false);
+        if (was == now) continue;
         const auto set_at = m_cloth_reloaded.find(cloth);
         const bool paired = set_at != m_cloth_reloaded.end() && GetTickCount64() - set_at->second < CLOTH_PAIR_MS;
-        m_cloth_off.push_back({cloth, paired ? now : was, paired ? m_frame + CLOTH_ENABLE_DELAY : 0});
-        if (!paired) ++off;
+        auto& c = hold_cloth(cloth);
+        c.signature = paired ? now : known != 0 ? known : was;
+        c.paired = c.paired || paired;
+        c.enable_at = paired ? m_frame + CLOTH_ENABLE_DELAY : 0;
+        if (!paired && c.want) ++off;
     }
     return off;
 }
@@ -2091,45 +2152,117 @@ uint32_t HotReload::pair_cloth(API::ManagedObject* go, uintptr_t old_res, uintpt
 void HotReload::cloth_reloaded(API::ManagedObject* cloth) {
     m_cloth_reloaded[cloth] = GetTickCount64();
     for (auto& c : m_cloth_off) {
-        if (c.cloth == cloth) c.enable_at = m_frame + CLOTH_ENABLE_DELAY;
+        if (c.cloth != cloth) continue;
+        c.paired = c.paired || c.signature != 0;
+        c.signature = 0;
+        c.enable_at = m_frame + CLOTH_ENABLE_DELAY;
     }
 }
 
+// Queues the loaded .pfb files whose dependencies include the .gpuc of the component, so that it is rebuilt from them. Returns whether there are any
+bool HotReload::rebuild_cloth(API::ManagedObject* cloth) {
+    constexpr uintptr_t PREFAB_DEPS = 0x60, PREFAB_DEPS_COUNT = 0x68;
+    static const auto pfb = handler_for_ext(L"pfb");
+    ResourceEntry gpuc{};
+    if (pfb == nullptr || !ResourceCache::read_entry(cloth_resource(cloth), gpuc)) return false;
+    const auto target = ResourceCache::normalize(gpuc.path);
+    const auto first = ResourceCache::list(L".pfb", 1);
+    uintptr_t vtable = 0;
+    if (first.empty() || !lower(first.front().path).ends_with(L".pfb") || !safe_read_ptr(first.front().resource, vtable)) return false;
+    std::vector<std::wstring> hits{};
+    for (const auto& e : ResourceCache::list(L"", SIZE_MAX, {vtable})) {
+        uintptr_t deps = 0;
+        uint32_t count = 0;
+        if (!e.ready || !safe_read_ptr(e.resource + PREFAB_DEPS, deps) || deps == 0 || !read_u32(e.resource + PREFAB_DEPS_COUNT, count) || count > 4096) continue;
+        for (uint32_t k = 0; k < count; ++k) {
+            uintptr_t dep = 0, path = 0;
+            if (!safe_read_ptr(deps + 8ull * k, dep) || dep == 0 || !safe_read_ptr(dep + 8, path)) continue;
+            if (!ResourceCache::path_matches(path, target)) continue;
+            hits.push_back(e.path);
+            break;
+        }
+    }
+    if (hits.empty()) return false;
+    PrefabLive::force_rebuild((uintptr_t)cloth, true);
+    for (const auto& path : hits) enqueue(path, pfb, L"GPU cloth has to be rebuilt");
+    return true;
+}
+
 void HotReload::update_cloth() {
-    if (m_cloth_off.empty()) return;
-    const bool sweep = m_frame % 600 == 0;
-    if (!sweep && std::none_of(m_cloth_off.begin(), m_cloth_off.end(), [&](const ClothOff& c) { return c.enable_at != 0 && c.enable_at <= m_frame; })) return;
-    // Components of characters that no longer exist (save loaded) are only released
+    if (m_cloth_off.empty() || m_frame % CLOTH_CHECK_FRAMES != 0) return;
+    // Components are only switched on or rebuilt once every file of the batch is in use
+    const bool idle = m_jobs.empty() && m_ready.empty() && m_plans.empty() && m_scans.empty() && m_awaiting.empty() && !PrefabLive::rebuild_busy();
+    if (!idle) return;
     const auto& api = API::get();
     const auto vm = api->get_vm_context();
     static const auto get_scene = api->tdb()->find_method("via.SceneManager", "get_CurrentScene");
     static const auto find_components = api->tdb()->find_method("via.Scene", "findComponents(System.Type)");
     const auto scene = get_scene ? get_scene->call<API::ManagedObject*>(vm, api->get_native_singleton("via.SceneManager")) : nullptr;
     if (scene == nullptr || find_components == nullptr) return;
-    std::unordered_set<API::ManagedObject*> alive{};
+    std::unordered_map<API::ManagedObject*, uintptr_t> alive{}; // Component -> object it is on
     for (const auto name : k_cloth_types) {
         const auto t = api->typeof(name);
         const auto arr = t ? find_components->call<API::ManagedObject*>(vm, scene, t) : nullptr;
         const auto count = array_count(arr);
-        for (uint32_t i = 0; i < count; ++i) alive.insert(*(API::ManagedObject**)((uintptr_t)arr + ARRAY_DATA + 8ull * i));
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto c = *(API::ManagedObject**)((uintptr_t)arr + ARRAY_DATA + 8ull * i);
+            if (c != nullptr) alive[c] = cloth_object(c);
+        }
     }
-    uint32_t on = 0;
-    for (size_t i = 0; i < m_cloth_off.size();) {
-        const auto c = m_cloth_off[i];
-        const bool gone = !alive.contains(c.cloth);
-        if (!gone && (c.enable_at == 0 || c.enable_at > m_frame)) {
-            ++i;
+    uint32_t on = 0, rebuilt = 0;
+    std::vector<ClothOff> next{};
+    std::vector<API::ManagedObject*> to_rebuild{};
+    for (auto c : m_cloth_off) {
+        const auto done = [&] {
+            PrefabLive::force_rebuild((uintptr_t)c.cloth, false);
+            c.cloth->release();
+        };
+        if (!alive.contains(c.cloth)) {
+            // Rebuilt from its .pfb with the mesh and .gpuc in use: the new component takes over the switch of the old one. Otherwise the character no longer exists (save loaded)
+            for (const auto& [n, go] : alive) {
+                if (go == 0 || go != c.go) continue;
+                m_cloth_reloaded[n] = GetTickCount64();
+                if (c.want && !cloth_enabled(n)) set_cloth_enabled(n, true);
+                ++rebuilt;
+            }
+            done();
             continue;
         }
-        if (!gone) {
+        if (c.enable_at == 0 || c.enable_at > m_frame) {
+            next.push_back(c);
+            continue;
+        }
+        const bool changed = gpuc_layout(cloth_resource(c.cloth)) != c.layout;
+        if ((changed || c.paired) && c.asked == 0) {
+            c.asked = GetTickCount64();
+            to_rebuild.push_back(c.cloth);
+            next.push_back(c);
+            continue;
+        }
+        if (c.asked != 0 && GetTickCount64() - c.asked < CLOTH_REBUILD_MS && PrefabLive::rebuild_forced((uintptr_t)c.cloth)) {
+            next.push_back(c);
+            continue;
+        }
+        if (changed) {
+            // Kept in the list without a plan: a .gpuc of the old layout or a rebuild brings it back
+            log("GPU cloth stays off: the component could not be rebuilt for the new .gpuc; load a save");
+            PrefabLive::force_rebuild((uintptr_t)c.cloth, false);
+            c.enable_at = 0;
+            c.asked = 0;
+            next.push_back(c);
+            continue;
+        }
+        if (c.want) {
             set_cloth_enabled(c.cloth, true);
             ++on;
         }
-        c.cloth->release();
-        m_cloth_off.erase(m_cloth_off.begin() + i);
+        done();
     }
+    m_cloth_off = std::move(next);
     std::erase_if(m_cloth_reloaded, [&](const auto& c) { return !alive.contains(c.first); });
+    if (rebuilt > 0) log("GPU cloth rebuilt for the new mesh or .gpuc: %u", rebuilt);
     if (on > 0) log("GPU cloth switched on again: %u", on);
+    for (const auto c : to_rebuild) rebuild_cloth(c);
 }
 
 uintptr_t HotReload::refresh_meshes(const std::wstring& path, uintptr_t new_res, const TypeHandler& handler) {
@@ -2335,7 +2468,7 @@ uintptr_t HotReload::refresh_meshes(const std::wstring& path, uintptr_t new_res,
         }
     }
     if (cloth_off > 0) {
-        log("  GPU cloth switched off on %u of them: the bones of the new mesh differ from those its .gpuc was made for; it is switched on again when a matching .gpuc or mesh is loaded, or load a save",
+        log("  GPU cloth switched off on %u of them: the new mesh does not match the one its .gpuc was made for; it is switched on again when a matching .gpuc or mesh is loaded, or load a save",
             cloth_off);
     }
     if (refreshed > 0) {
@@ -2754,6 +2887,8 @@ uint32_t HotReload::refresh_components(const Job& j) {
                 // The setter may drop the last reference to the old file, which the update functions still read
                 const bool sfur = p.owner == "via.render.ShellFurMesh";
                 if (gpuc || sfur) res_api->add_ref((REFrameworkResourceHandle)used);
+                // The cloth must be off before it gets the new file: with a file of another layout the engine's worker threads read missing buffers
+                if (gpuc && gpuc_layout(j.new_res) != gpuc_layout(used)) hold_cloth(o);
                 if (auto h = new_holder(); h && !p.set->invoke(o, {h}).exception_thrown) {
                     if (gpuc) {
                         update_gpuc_configs(o, used, j.new_res);
