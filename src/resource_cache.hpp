@@ -2,7 +2,7 @@
 // Access to the via.ResourceManager resource cache of RE4R (Resident Evil 4 remake)
 //
 // Ported from MHWS-Files-HotReload, whose MHWilds cache is a chained hash table. RE4R keeps its cache in an MSVC std::map
-// (red-black tree); layout read from re4.exe (2026-12-02 build on disk, RVAs below) and from live memory (probe-skill/05):
+// (red-black tree); layout read from re4.exe (2026-12-02 build on disk, RVAs below) and from live memory:
 //
 // ResourceManager layout (RE4R):
 //   +0x068  u64                tail of the pending-destroy queue (Michael-Scott queue, 48-bit pointer + 16-bit tag)
