@@ -31,7 +31,7 @@ namespace hr {
 namespace {
 using API = reframework::API;
 
-// RE4R port phase. Phase 1: mesh / mdf2 / tex / chain only. The MHWilds handlers for pfb, user, gui, rcol, efx and the rest
+// RE4R port phase. Phase 1: the types in k_cached_live_types_phase1, plus efx and uvs. The MHWilds handlers for pfb, gui, rcol and the rest
 // stay in the code but are not registered: their hard-coded offsets and engine signatures are MHWilds ones and have not been redone for RE4R yet
 constexpr int k_port_phase = 1;
 // Phase 2, first step: .user field write-back (RSZ engine functions and type structures redone for RE4R) on top of phase 1; pfb and the other MHWilds handlers stay off
@@ -120,7 +120,8 @@ void warm_property_index();
 
 const TypeHandler* handler_for_ext(const std::wstring& ext) {
     for (const auto& h : k_handlers) {
-        if (k_port_phase < 2) break;
+        // efx / uvs only use reflected methods, the managed holder layout and the cache table, all of which match on RE4R
+        if (k_port_phase < 2 && ext != L"efx" && ext != L"uvs") continue;
         if (ext == h.ext) return &h;
     }
     return cache_handler_for_ext(ext);
@@ -238,11 +239,12 @@ bool HotReload::initialize() {
     }
     log("Started, watching %s", narrow(m_natives_dir.wstring()).c_str());
     if (k_port_phase < 2) {
-        // Phase 1: the pfb / user / gui / efx machinery (spawn tracking hook, RSZ engine functions, structure checks of PrefabLive) uses MHWilds signatures; none of it is started
+        m_ref_index.start(m_natives_dir, {L".efx.", L".uvs."});
+        // Phase 1: the pfb / user / gui machinery (spawn tracking hook, RSZ engine functions, structure checks of PrefabLive) uses MHWilds signatures; none of it is started
         if (const auto types = ResourceCache::resource_types(); types.empty()) {
             log("Could not read the engine resource type table; no file type is hot reloaded");
         } else {
-            log("Engine resource type table: %zu entries. mesh/mdf2/tex/chain/mmtr/jcns/gpuc/motbank/motlist/rtex/sfur: cache updated and scene components refreshed;%s other types are not handled yet",
+            log("Engine resource type table: %zu entries. mesh/mdf2/tex/chain/mmtr/jcns/gpuc/motbank/motlist/rtex/sfur: cache updated and scene components refreshed; efx/uvs: references replaced and playing effects restarted;%s other types are not handled yet",
                 types.size(), k_port_user ? " user: fields written to the loaded object after the layout check;" : "");
         }
         if (!k_port_user) {
@@ -1007,7 +1009,6 @@ bool HotReload::effect_dependency(const TypeHandler* h) {
 // so the loose uvs (textures only) and efx referencing them are reloaded. When the same efx also references other files being reloaded in this batch (uvs, cascaded mdf2, etc.),
 // waits_for_effect_deps in the start loop makes it wait for those; the cascade on their completion merges with it so it loads only once
 void HotReload::cascade_effects(const Job& j) {
-    if (k_port_phase < 2) return; // efx / uvs are not handled in RE4R phase 1 (the referrer index is not built)
     if (!effect_dependency(j.handler)) return;
     static const auto uvs_handler = handler_for_ext(L"uvs");
     static const auto efx_handler = handler_for_ext(L"efx");
