@@ -1,3 +1,7 @@
 build/
-*.user
+dist/
+work/
 .vs/
+.claude/
+*.user
+docs/progress.md

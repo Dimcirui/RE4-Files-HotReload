@@ -31,7 +31,7 @@ constexpr uintptr_t RSZ_OBJECT_TABLE = 0x30;
 constexpr uint32_t RSZ_USERDATA_ENTRY = 16; // {instance index, type hash, path offset (8)}
 constexpr uint32_t MAX_INSTANCES = 1 << 20;
 constexpr uintptr_t RETYPE_HASH = 0x08;         // Matches the type hash in the RSZ instance table (the engine's main function validates existing objects with it), i.e. the type database fqn
-constexpr uintptr_t RETYPE_PARENT = 0x40;       // The engine's instantiate function builds the type chain: mov rax,[rax+40h]
+constexpr uintptr_t RETYPE_PARENT = 0x38;       // Parent type. RE4R 0x38 (REFramework ReClass_Internal_RE4 REType::super); MHWilds 0x40. Checked against REFramework's TypeInfo API at startup
 constexpr uintptr_t FIELDLIST_VARIABLES = RSZ_FIELDLIST_VARIABLES;
 // Startup verification result for the three offsets above (rsz_check_type_layout); if it failed, lookups by type hash and variable descriptors by property id both return nothing
 bool g_type_layout_ok = false;
@@ -68,6 +68,7 @@ struct Engine {
     uint8_t fields_off{};
     uint8_t deser_off{};        // REFieldList -> deserialize function (taken from the native dispatch function's mov rax,[rcx+DESER])
     uint8_t native_base_off{};  // Managed REType -> nearest native ancestor REType (taken from the managed deserialize function)
+    uint8_t sequence_off{};     // REType -> managed deserialize sequence {entries, u32 count} (taken from the managed deserialize function; RE4R 0x60, MHWilds 0x68)
     uintptr_t default_fields{}; // Slot holding the default used when the REFieldList is null
     // Thread context: usage count, scope depth, and enter/leave functions
     uint8_t ctx_refs{};
@@ -106,6 +107,15 @@ bool is_function_entry(uintptr_t addr) {
     return entry != nullptr && image_base + entry->BeginAddress == addr;
 }
 
+// RE4R (re4.exe 2026-12-02 build, RVAs for reference only; everything is read from machine code at runtime). The RSZ main function is 0x3A4EAA0
+// (located by prefab_live through its "cmp dword ptr [r14],'RSZ\0'"); its code differs from MHWilds, so each step has its own RE4 signature:
+//   context:   call get_context; mov rbx,rax; ...; cmp dword ptr [rax+REFS],0; jne; mov rcx,rax; call begin; inc dword ptr [rbx+REFS]
+//   exception: mov rax,[rbx+HOLDER]; cmp qword ptr [rax+SLOT],0; je; mov rcx,rbx; call unhandled        (right before the scope)
+//   scope:     inc dword ptr [rbx+DEPTH]; mov dl,1; mov rcx,rbx; call scope_flag
+//   dispatch:  call [rax+VT]; movzx ecx,byte ptr [rax+FLAGS]; shr cl,BIT; test cl,1; je native; ...; call managed
+//   native:    mov rax,[rax+FIELDS]; ...; mov rcx,[rip+default]; ...; cmovne rcx,rax; call native_dispatch   (native_dispatch: mov rax,[rcx+DESER])
+//   end:       sub dword ptr [rbx+REFS],1; ...; mov rcx,rbx; call unhandled; mov rcx,rbx; call frame_cleanup; mov rcx,rbx; call leave
+//   managed:   mov rax,[rcx+NATIVE_BASE]; ...; mov rdi,[rbx+SEQ]; mov esi,[rbx+SEQ+8]; shl rsi,4
 Engine locate_engine() {
     Engine e{};
     const auto main = rsz_engine_deserializer();
@@ -114,89 +124,93 @@ Engine locate_engine() {
     const auto code = (const uint8_t*)main;
     constexpr size_t MAIN_LEN = 0x1000;
     constexpr int _ = -1;
-
-    // Instance dispatch
-    const auto p = find_bytes(code, MAIN_LEN, {0xFF, 0x50, _, 0xF6, 0x40, _, _, 0x75, _, 0x48, 0x8B, 0x48, _, 0x48, 0x85, 0xC9, 0x75, _, 0x48, 0x8B, 0x0D});
-    if (p == nullptr) {
-        log_disabled("[RSZ] Instance dispatch code not found in the main function");
-        return e;
-    }
-    e.vt_get_type = p[2];
-    e.flags_off = p[5];
-    e.managed_flag = p[6];
-    e.fields_off = p[12];
-    e.default_fields = (uintptr_t)(p + 25) + *(const int32_t*)(p + 21);
-
-    // After it: native dispatch (leaf function: mov rax,[rcx+DESER]; test rax,rax) and managed deserialization (has unwind info)
     const auto image = (uintptr_t)GetModuleHandleW(nullptr);
-    const auto nt = (PIMAGE_NT_HEADERS)(image + ((PIMAGE_DOS_HEADER)image)->e_lfanew);
-    const auto image_end = image + nt->OptionalHeader.SizeOfImage;
-    uintptr_t managed = 0;
-    for (uint32_t j = 25; j < 0x80 && managed == 0; ++j) {
-        if (p[j] != 0xE8) continue;
-        const auto t = call_target(p + j);
-        if (t < image || t + 16 > image_end) continue;
-        const auto d = (const uint8_t*)t;
-        if (e.deser_off == 0) {
-            if (d[0] == 0x48 && d[1] == 0x8B && d[2] == 0x41 && d[4] == 0x48 && d[5] == 0x85 && d[6] == 0xC0) {
-                e.deser_off = d[3];
-                j += 4;
-            }
-        } else if (is_function_entry(t)) {
-            managed = t;
-        }
-    }
-    if (e.deser_off == 0 || managed == 0) {
-        log_disabled("[RSZ] Native dispatch function / managed deserialize function not found");
-        return e;
-    }
-    // Managed deserialization: mov rax,[rdi+NATIVE_BASE]; mov rcx,[rax+FIELDS]; test rcx,rcx; jnz; mov rcx,[rip+default]
-    const auto m = find_bytes((const uint8_t*)managed, 0x100, {0x48, 0x8B, _, _, 0x48, 0x8B, 0x48, e.fields_off, 0x48, 0x85, 0xC9, 0x75, _, 0x48, 0x8B, 0x0D});
-    if (m == nullptr) {
-        log_disabled("[RSZ] Native ancestor offset not found in the managed deserialize function");
-        return e;
-    }
-    e.native_base_off = m[3];
 
-    // Start: mov eax,[rax+REFS]; test eax,eax; jnz; mov rcx,rsi; call context init
-    const auto b = find_bytes(code, 0x100, {0x8B, 0x40, _, 0x85, 0xC0, 0x75, _, 0x48, 0x89, _, 0xE8});
-    // Scope: inc dword ptr [rsi+DEPTH]; mov rcx,rsi; mov dl,1; call deserialize flag
-    const auto s = find_bytes(code, MAIN_LEN, {0xFF, 0x46, _, 0x48, 0x89, _, 0xB2, 0x01, 0xE8});
-    if (b == nullptr || s == nullptr) {
+    // Context: cmp dword ptr [rax+REFS],0; jne; mov rcx,rax; call begin; inc dword ptr [rbx+REFS]
+    const auto b = find_bytes(code, 0x100, {0x83, 0x78, _, 0x00, 0x75, _, 0x48, 0x8B, 0xC8, 0xE8, _, _, _, _, 0xFF, 0x43, _});
+    // Scope: inc dword ptr [rbx+DEPTH]; mov dl,1; mov rcx,rbx; call scope_flag
+    const auto sc = find_bytes(code, MAIN_LEN, {0xFF, 0x43, _, 0xB2, 0x01, 0x48, 0x8B, 0xCB, 0xE8});
+    if (b == nullptr || sc == nullptr || b[2] != b[16]) {
         log_disabled("[RSZ] Thread context enter code not found in the main function");
         return e;
     }
     e.ctx_refs = b[2];
-    e.ctx_begin = (CtxFn)call_target(b + 10);
-    e.ctx_depth = s[2];
-    e.scope_flag = (ScopeFn)call_target(s + 8);
-    // Before the scope: mov rax,[rsi+HOLDER]; cmp qword ptr [rax+SLOT],0; jz; mov rcx,rsi; call unhandled exception
-    const auto x = s - 0x13;
-    if (x < code || x[0] != 0x48 || x[1] != 0x8B || x[4] != 0x48 || x[5] != 0x83 || x[6] != 0x78 || x[8] != 0x00 || x[9] != 0x74 || x[11] != 0x48 ||
-        x[12] != 0x89 || x[14] != 0xE8) {
+    e.ctx_begin = (CtxFn)call_target(b + 9);
+    e.ctx_depth = sc[2];
+    e.scope_flag = (ScopeFn)call_target(sc + 8);
+    // Exception check right before the scope: mov rax,[rbx+HOLDER]; cmp qword ptr [rax+SLOT],0; je; mov rcx,rbx; call unhandled
+    const auto x = sc - 0x13;
+    if (x < code || x[0] != 0x48 || x[1] != 0x8B || x[2] != 0x43 || x[4] != 0x48 || x[5] != 0x83 || x[6] != 0x78 || x[8] != 0x00 || x[9] != 0x74 ||
+        x[11] != 0x48 || x[12] != 0x8B || x[13] != 0xCB || x[14] != 0xE8) {
         log_disabled("[RSZ] Managed exception check code not found in the main function");
         return e;
     }
     e.exc_holder = x[3];
     e.exc_slot = x[7];
     e.ctx_unhandled = (CtxFn)call_target(x + 14);
-    // End: dec eax; mov [rsi+REFS],eax; test eax,eax; jnz; mov rax,[rsi+50h]; cmp qword ptr [rax+18h],0; jnz; mov rcx,rsi; call frame cleanup; mov rcx,rsi; call leave
-    const auto t = find_bytes(code, MAIN_LEN, {0xFF, 0xC8, 0x89, _, e.ctx_refs, 0x85, 0xC0, 0x75, _, 0x48, 0x8B, _, _, 0x48, 0x83, _, _, 0x00, 0x0F, 0x85, _, _,
-                                               _, _, 0x48, 0x89, _, 0xE8, _, _, _, _, 0x48, 0x89, _, 0xE8});
-    if (t == nullptr) {
+
+    // Instance dispatch: call [rax+VT]; movzx ecx,byte ptr [rax+FLAGS]; shr cl,BIT; test cl,1; je native
+    const auto d = find_bytes(code, MAIN_LEN, {0xFF, 0x50, _, 0x0F, 0xB6, 0x48, _, 0xC0, 0xE9, _, 0xF6, 0xC1, 0x01, 0x74, _});
+    if (d == nullptr || d[9] > 7) {
+        log_disabled("[RSZ] Instance dispatch code not found in the main function");
+        return e;
+    }
+    e.vt_get_type = d[2];
+    e.flags_off = d[6];
+    e.managed_flag = (uint8_t)(1u << d[9]);
+    // Managed branch: the first call after the dispatch is the managed deserialize function
+    uintptr_t managed = 0;
+    for (uint32_t j = 15; j < 0x40 && managed == 0; ++j) {
+        if (d[j] == 0xE8 && is_function_entry(call_target(d + j))) managed = call_target(d + j);
+    }
+    // Native branch (jump target of the je): mov rax,[rax+FIELDS]; lea r9,[rsp+..]; mov rcx,[rip+default]; lea r8,[rsp+..]; test rax,rax; mov rdx,rsi;
+    // cmovne rcx,rax; call native_dispatch
+    const auto nb = d + 15 + (int8_t)d[14];
+    const auto n = find_bytes(nb, 0x20, {0x48, 0x8B, 0x40, _, 0x4C, 0x8D, 0x4C, 0x24, _, 0x48, 0x8B, 0x0D, _, _, _, _, 0x4C, 0x8D, 0x44, 0x24, _, 0x48, 0x85, 0xC0,
+                                          0x48, 0x8B, 0xD6, 0x48, 0x0F, 0x45, 0xC8, 0xE8});
+    if (managed == 0 || n == nullptr) {
+        log_disabled("[RSZ] Native dispatch / managed deserialize call not found in the main function");
+        return e;
+    }
+    e.fields_off = n[3];
+    e.default_fields = (uintptr_t)(n + 16) + *(const int32_t*)(n + 12);
+    // Native dispatch function: mov rax,[rcx+DESER]; mov r10,r8; mov r11,rdx; test rax,rax
+    const auto nd = (const uint8_t*)call_target(n + 31);
+    if (nd[0] != 0x48 || nd[1] != 0x8B || nd[2] != 0x41 || nd[4] != 0x4D || nd[5] != 0x8B || nd[6] != 0xD0 || nd[10] != 0x48 || nd[11] != 0x85 ||
+        nd[12] != 0xC0) {
+        log_disabled("[RSZ] Native dispatch function has unexpected code");
+        return e;
+    }
+    e.deser_off = nd[3];
+    // Managed deserialization: mov rax,[rcx+NATIVE_BASE]; mov r8,r15; mov rcx,[rip+default] ... mov rdi,[rbx+SEQ]; mov esi,[rbx+SEQ+8]; shl rsi,4
+    const auto m = find_bytes((const uint8_t*)managed, 0x100, {0x48, 0x8B, 0x41, _, 0x4D, 0x8B, 0xC7, 0x48, 0x8B, 0x0D});
+    const auto q = find_bytes((const uint8_t*)managed, 0x180, {0x48, 0x8B, 0x7B, _, 0x8B, 0x73, _, 0x48, 0xC1, 0xE6, 0x04});
+    if (m == nullptr || q == nullptr || q[6] != (uint8_t)(q[3] + 8)) {
+        log_disabled("[RSZ] Native ancestor / deserialize sequence offset not found in the managed deserialize function");
+        return e;
+    }
+    e.native_base_off = m[3];
+    e.sequence_off = q[3];
+
+    // End: sub dword ptr [rbx+REFS],1; ... mov rcx,rbx; call unhandled; mov rcx,rbx; call frame_cleanup; mov rcx,rbx; call leave
+    const uint8_t refs = e.ctx_refs;
+    const auto te = find_bytes(code, MAIN_LEN * 2, {0x83, 0x6B, refs, 0x01});
+    const auto t = te ? find_bytes(te, 0x40, {0x48, 0x8B, 0xCB, 0xE8, _, _, _, _, 0x48, 0x8B, 0xCB, 0xE8, _, _, _, _, 0x48, 0x8B, 0xCB, 0xE8}) : nullptr;
+    if (t == nullptr || call_target(t + 3) != (uintptr_t)e.ctx_unhandled) {
         log_disabled("[RSZ] Thread context end code not found in the main function");
         return e;
     }
-    e.ctx_gc = (CtxFn)call_target(t + 27);
-    e.ctx_end = (CtxFn)call_target(t + 35);
+    e.ctx_gc = (CtxFn)call_target(t + 11);
+    e.ctx_end = (CtxFn)call_target(t + 19);
     e.ok = true;
 
-    log("[RSZ] Main function +%llx; REType: type vtable slot 0x%x, flags +0x%x&0x%x, field list +0x%x, native ancestor +0x%x; REFieldList deserialize +0x%x; "
-        "context: count +0x%x, depth +0x%x, enter +%llx, frame cleanup +%llx, end +%llx, scope +%llx",
-        (unsigned long long)(main - image), e.vt_get_type, e.flags_off, e.managed_flag, e.fields_off, e.native_base_off, e.deser_off, e.ctx_refs,
-        e.ctx_depth, (unsigned long long)((uintptr_t)e.ctx_begin - image), (unsigned long long)((uintptr_t)e.ctx_gc - image),
+    log("[RSZ] Main function +%llx; REType: type vtable slot 0x%x, flags +0x%x&0x%x, field list +0x%x, native ancestor +0x%x, deserialize sequence +0x%x; "
+        "REFieldList deserialize +0x%x; context: count +0x%x, depth +0x%x, enter +%llx, frame cleanup +%llx, end +%llx, scope +%llx",
+        (unsigned long long)(main - image), e.vt_get_type, e.flags_off, e.managed_flag, e.fields_off, e.native_base_off, e.sequence_off, e.deser_off,
+        e.ctx_refs, e.ctx_depth, (unsigned long long)((uintptr_t)e.ctx_begin - image), (unsigned long long)((uintptr_t)e.ctx_gc - image),
         (unsigned long long)((uintptr_t)e.ctx_end - image), (unsigned long long)((uintptr_t)e.scope_flag - image));
-    log("[RSZ] Managed exception slot [ctx+0x%x]+0x%x, unhandled exception +%llx", e.exc_holder, e.exc_slot, (unsigned long long)((uintptr_t)e.ctx_unhandled - image));
+    log("[RSZ] Managed exception slot [ctx+0x%x]+0x%x, unhandled exception +%llx", e.exc_holder, e.exc_slot,
+        (unsigned long long)((uintptr_t)e.ctx_unhandled - image));
     return e;
 }
 
@@ -663,6 +677,11 @@ uintptr_t rsz_variable_by_id(uintptr_t obj, uint32_t prop_id) {
     return desc;
 }
 
+uintptr_t rsz_sequence_offset() {
+    const auto& e = engine();
+    return e.ok ? e.sequence_off : 0;
+}
+
 bool rsz_managed_type(uintptr_t retype) {
     const auto& e = engine();
     if (!e.ok || retype == 0) return false;
@@ -729,7 +748,7 @@ bool rsz_check_type_layout(std::string& report) {
         }
     };
     check("REType +0x08 hash", tested, bad_hash, 200, first_hash);
-    check("REType +0x40 parent type", parents, bad_parent, 100, first_parent);
+    check("REType +0x38 parent type", parents, bad_parent, 100, first_parent);
     check("REFieldList +0x20 variable table", vars, bad_vars, 50, first_vars);
     g_type_layout_ok = problems.empty();
     if (g_type_layout_ok) {

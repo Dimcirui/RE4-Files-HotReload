@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cwctype>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <set>
 #include <tuple>
@@ -30,6 +31,12 @@ namespace hr {
 namespace {
 using API = reframework::API;
 
+// RE4R port phase. Phase 1: mesh / mdf2 / tex / chain only. The MHWilds handlers for pfb, user, gui, rcol, efx and the rest
+// stay in the code but are not registered: their hard-coded offsets and engine signatures are MHWilds ones and have not been redone for RE4R yet
+constexpr int k_port_phase = 1;
+// Phase 2, first step: .user field write-back (RSZ engine functions and type structures redone for RE4R) on top of phase 1; pfb and the other MHWilds handlers stay off
+constexpr bool k_port_user = true;
+
 const TypeHandler k_handlers[] = {
     {L"efx", "via.effect.EffectResource", "via.effect.EffectResourceHolder", true, true, false, false, false},
     {L"efcsv", "via.effect.EffectCsvResource", "via.effect.EffectCsvResourceHolder", false, true, false, false, false},
@@ -51,7 +58,12 @@ const TypeHandler k_handlers[] = {
 
 // Types not in k_handlers but with live handling after saving (refreshing users or cascading in finish_cached): the type is taken from the engine's resource type table,
 // the cache is updated first and then handled. Other registered types (scn, msg, jmap, etc.) leave existing objects unchanged with a cache-only update, so they are not hot reloaded (removed at the user's request on 2026-11-11)
-const std::unordered_set<std::string_view> k_cached_live_types = {
+// RE4R phase 1: the types whose live handling is ported (RE4R's chain is via.motion.ChainResource, used by via.motion.Chain)
+const std::unordered_set<std::string_view> k_cached_live_types_phase1 = {
+    "via.render.MeshResource", "via.render.MeshMaterialResource", "via.render.TextureResource", "via.motion.ChainResource",
+    "via.render.MasterMaterialResource"};
+// MHWilds list (later phases)
+const std::unordered_set<std::string_view> k_cached_live_types_all = {
     "via.UserDataResource",          "via.physics.RequestSetColliderResource", "via.gui.GUIResource",
     "via.render.MeshResource",       "via.render.MeshMaterialResource",        "via.render.TextureResource",
     "via.render.MasterMaterialResource", "via.render.RenderTargetTextureResource", "via.motion.Chain2Resource",
@@ -73,7 +85,9 @@ const TypeHandler* cache_handler_for_ext(const std::wstring& ext) {
     auto it = handlers.find(ext);
     if (it == handlers.end()) {
         std::unique_ptr<CachedType> h{};
-        if (auto type = ResourceCache::resource_type_for_ext(ext); !type.empty() && k_cached_live_types.contains(type)) {
+        const auto& live_types = k_port_phase < 2 ? k_cached_live_types_phase1 : k_cached_live_types_all;
+        if (auto type = ResourceCache::resource_type_for_ext(ext);
+            !type.empty() && (live_types.contains(type) || (k_port_user && type == "via.UserDataResource") || type == "via.motion.SkeletonResource")) {
             h = std::make_unique<CachedType>();
             h->ext = ext;
             h->type = std::move(type);
@@ -90,6 +104,8 @@ const std::vector<std::string> k_owner_types = {"via.ResourceHolder", "via.Prefa
 constexpr uintptr_t OWNER_RESOURCE_OFFSET = 0x10;
 
 constexpr uintptr_t RES_READY = 0x38;
+// UserDataResource -> root object (via.UserData). RE4R +0x80 (create_userdata re4.exe 0x39EFC00: cache hit reads [res+80h], creation writes [res+80h]); MHWilds +0x88
+constexpr uintptr_t USERDATA_ROOT = 0x80;
 constexpr uintptr_t ARRAY_COUNT = 0x1C;
 constexpr uintptr_t ARRAY_DATA = 0x20;
 
@@ -102,6 +118,7 @@ void warm_property_index();
 
 const TypeHandler* handler_for_ext(const std::wstring& ext) {
     for (const auto& h : k_handlers) {
+        if (k_port_phase < 2) break;
         if (ext == h.ext) return &h;
     }
     return cache_handler_for_ext(ext);
@@ -125,6 +142,27 @@ bool is_ready(uintptr_t res) {
 const char* g_scan_stage = "";
 
 // Called with SEH in a function without C++ objects; C++ exceptions (0xE06D7363), access violations, etc. are all caught here and the exception code returned
+// Managed array layout (count at +0x1C, elements from +0x20; the same in MHWilds and RE4R as far as REFramework's SDK knows): checked once against System.Array.get_Length
+// on the first array the plugin reads; if it does not match, no array is read and scene components are not refreshed. Upstream checked this in PrefabLive::check_layout,
+// which RE4R phase 1 does not run
+uint32_t array_count(API::ManagedObject* arr) {
+    static int state = 0; // 0 unknown, 1 ok, -1 mismatch
+    if (arr == nullptr || state < 0) return 0;
+    uintptr_t raw = 0;
+    if (!safe_read_ptr((uintptr_t)arr + 0x18, raw)) return 0;
+    const auto count = (uint32_t)(raw >> 32); // +0x1C
+    if (state == 0) {
+        static const auto get_length = API::get()->tdb()->find_method("System.Array", "get_Length");
+        const auto r = get_length ? get_length->invoke(arr, std::vector<void*>{}) : reframework::InvokeRet{};
+        if (get_length == nullptr || r.exception_thrown) return 0;
+        state = (uint32_t)r.dword == count ? 1 : -1;
+        if (state < 0) log_disabled("Layout check: managed array count at +0x1C (%u) differs from System.Array.get_Length (%u); scene components are not refreshed", count, (uint32_t)r.dword);
+        else log("Layout check: managed array count at +0x1C matches System.Array.get_Length (%u)", count);
+        if (state < 0) return 0;
+    }
+    return count;
+}
+
 template <typename F> DWORD seh_call(F& f) {
     __try {
         f();
@@ -197,14 +235,28 @@ bool HotReload::initialize() {
         return false;
     }
     log("Started, watching %s", narrow(m_natives_dir.wstring()).c_str());
-    m_ref_index.start(m_natives_dir, {L".efx.", L".uvs.", L".motlist."});
-    if (const auto types = ResourceCache::resource_types(); types.empty()) {
-        log("Could not read the engine resource type table; files other than pfb/efx/uvs/efcsv will not update the cache");
+    if (k_port_phase < 2) {
+        // Phase 1: the pfb / user / gui / efx machinery (spawn tracking hook, RSZ engine functions, structure checks of PrefabLive) uses MHWilds signatures; none of it is started
+        if (const auto types = ResourceCache::resource_types(); types.empty()) {
+            log("Could not read the engine resource type table; no file type is hot reloaded");
+        } else {
+            log("Engine resource type table: %zu entries. RE4R port phase 1: mesh/mdf2/tex/chain/mmtr: cache updated and scene components refreshed;%s other types are not handled yet",
+                types.size(), k_port_user ? " user: fields written to the loaded object after the layout check;" : "");
+        }
+        if (!k_port_user) {
+            m_layout_pending = false;
+            return true;
+        }
     } else {
-        log("Engine resource type table: %zu entries. pfb: live writes to instances; efx/uvs/efcsv/htex/sfur/jcns/fbxskel/motbank: references replaced; "
-            "user/rcol/gui/mesh/mdf2/tex/mmtr/rtex/chain2/clsp/gpuc/motlist/mot/uvar/abcmesh: cache updated and users refreshed; other types are not handled", types.size());
+        m_ref_index.start(m_natives_dir, {L".efx.", L".uvs.", L".motlist."});
+        if (const auto types = ResourceCache::resource_types(); types.empty()) {
+            log("Could not read the engine resource type table; files other than pfb/efx/uvs/efcsv will not update the cache");
+        } else {
+            log("Engine resource type table: %zu entries. pfb: live writes to instances; efx/uvs/efcsv/htex/sfur/jcns/fbxskel/motbank: references replaced; "
+                "user/rcol/gui/mesh/mdf2/tex/mmtr/rtex/chain2/clsp/gpuc/motlist/mot/uvar/abcmesh: cache updated and users refreshed; other types are not handled", types.size());
+        }
+        PrefabLive::install_tracking();
     }
-    PrefabLive::install_tracking();
     rsz_warm_up();
     warm_property_index();
     // Current content of .user files in natives (read in the background): used as the "previous version" on the first save of a session so only fields the file changed are written,
@@ -312,7 +364,7 @@ void HotReload::enqueue(const std::wstring& path, const TypeHandler* handler, co
 static void force_loose(const std::wstring& rel) {
     using ForceLooseFn = void (*)(const wchar_t*);
     static const auto fn = []() -> ForceLooseFn {
-        const auto m = GetModuleHandleW(L"file_hotreload.dll");
+        const auto m = GetModuleHandleW(L"re4_hot_reload.dll");
         return m ? (ForceLooseFn)GetProcAddress(m, "loader_force_loose") : nullptr;
     }();
     if (fn != nullptr) fn((L"natives/" + rel).c_str());
@@ -322,7 +374,7 @@ static void force_loose(const std::wstring& rel) {
 static bool loose_stats(const std::wstring& rel, uint32_t& loose, uint32_t& forced, uint32_t& missing) {
     using StatsFn = bool (*)(const wchar_t*, uint32_t*, uint32_t*, uint32_t*);
     static const auto fn = []() -> StatsFn {
-        const auto m = GetModuleHandleW(L"file_hotreload.dll");
+        const auto m = GetModuleHandleW(L"re4_hot_reload.dll");
         return m ? (StatsFn)GetProcAddress(m, "loader_loose_stats") : nullptr;
     }();
     return fn != nullptr && fn((L"natives/" + rel).c_str(), &loose, &forced, &missing);
@@ -404,16 +456,16 @@ void HotReload::on_dependency_saved(const std::wstring& res_path) {
     }
 }
 
-// .user must be loaded through the engine's create_userdata (0x14A4A5FF0, 1.42.0.3): it builds the root object, stores it at resource +0x88, then reads the file;
-// a UserDataResource created with create_resource has an empty +0x88 and the load thread hits an access violation reading it (crash observed 2026-10-31 at exe+a4d2036).
+// .user must be loaded through the engine's create_userdata (RE4R re4.exe 0x39EFC00; MHWilds 0x14A4A5FF0): it builds the root object, stores it at resource USERDATA_ROOT, then reads the file;
+// a UserDataResource created with create_resource has an empty USERDATA_ROOT and the load thread hits an access violation reading it (crash observed 2026-10-31 at exe+a4d2036).
 // The type argument of create_userdata is the root object's class (taken from the old resource's root object); the resource goes into the same cache table and the root object is returned.
-// Reference relationships: the root object holds one reference to the resource; resource +0x88 points to the root object without holding it; the returned root object reference is its only reference.
-// While the plugin holds the new resource it must also hold the root object, otherwise the root object is reclaimed, resource +0x88 dangles, and the game later reads freed memory when it takes the resource from the cache
+// Reference relationships: the root object holds one reference to the resource; resource USERDATA_ROOT points to the root object without holding it; the returned root object reference is its only reference.
+// While the plugin holds the new resource it must also hold the root object, otherwise the root object is reclaimed, resource USERDATA_ROOT dangles, and the game later reads freed memory when it takes the resource from the cache
 // (observed 2026-11-07: reloading again after a cache-only update reported "old resource has no userdata root object"; after a tester saved HairAdjustList.user,
 // setting hair crashed in HairAdjustList.getParam reading _Style). When the plugin releases this resource, release_resource releases the root object as well.
 // The same holds for .user resources loaded by the game: whenever the plugin holds one (old resource during a reload, orphans), it also holds its root object (hold_userdata_root).
 // Holding only the resource kept it in the cache after the game released the root (e.g. the equipment preview switched the helmet away while a reload was loading),
-// and the next load of the path got a resource whose +0x88 pointed to a freed object (reproduced 2026-11-15: crash in HairAdjustList.getParam after putting the helmet back on)
+// and the next load of the path got a resource whose USERDATA_ROOT pointed to a freed object (reproduced 2026-11-15: crash in HairAdjustList.getParam after putting the helmet back on)
 namespace {
 struct UserRoot {
     uintptr_t root{};
@@ -426,7 +478,6 @@ std::unordered_map<uintptr_t, UserRoot> g_user_roots{}; // .user resources held 
 
 // Call after the plugin adds a reference to a via.UserDataResource: the root object is held for as long as the plugin holds the resource
 static void hold_userdata_root(uintptr_t res) {
-    constexpr uintptr_t USERDATA_ROOT = 0x88;
     std::lock_guard lock{g_user_roots_mutex};
     if (const auto it = g_user_roots.find(res); it != g_user_roots.end()) {
         ++it->second.holds;
@@ -474,7 +525,7 @@ static void release_resource(uintptr_t res) {
             if (u.holds > 0) --u.holds;
             if (u.holds == 0) {
                 // A reference the plugin added itself is always released. The root returned by create_userdata is released only when nothing but the plugin and the root hold the resource,
-                // otherwise it is kept (possibly a small leak): someone else holding the resource may still read the root through +0x88
+                // otherwise it is kept (possibly a small leak): someone else holding the resource may still read the root through USERDATA_ROOT
                 uintptr_t refs = 0; // +0x28 resource reference count (int32)
                 if (!u.owned || (safe_read_ptr(res + 0x28, refs) && (int32_t)(uint32_t)refs <= 2)) {
                     root = u.root;
@@ -534,7 +585,6 @@ static void release_retired_all() {
 }
 
 static uintptr_t create_userdata_resource(uintptr_t old_res, const std::string& path) {
-    constexpr uintptr_t USERDATA_ROOT = 0x88;
     const auto& api = API::get();
     uintptr_t root = 0;
     if (!safe_read_ptr(old_res + USERDATA_ROOT, root) || !managed_object_safe(root)) {
@@ -579,7 +629,7 @@ uintptr_t gui_resource_in_use(const std::wstring& path) {
     auto arr = scene && find_components ? find_components->call<API::ManagedObject*>(vm, scene, api->typeof("via.gui.GUI")) : nullptr;
     if (arr == nullptr) return 0;
     const auto key = ResourceCache::normalize(path);
-    const auto count = *(uint32_t*)((uintptr_t)arr + ARRAY_COUNT);
+    const auto count = array_count((API::ManagedObject*)arr);
     for (uint32_t i = 0; i < count; ++i) {
         const auto gui = *(uintptr_t*)((uintptr_t)arr + ARRAY_DATA + 8ull * i);
         const auto res = PrefabLive::gui_resource(gui);
@@ -797,7 +847,7 @@ void HotReload::restart_effect_players(const ResMap& map) {
     auto arr = find_components->call<API::ManagedObject*>(vm, scene, api->typeof("via.effect.EffectPlayer"));
     if (arr == nullptr) return;
 
-    const auto count = *(uint32_t*)((uintptr_t)arr + ARRAY_COUNT);
+    const auto count = array_count((API::ManagedObject*)arr);
     uint32_t refreshed = 0, restarted = 0;
     for (uint32_t i = 0; i < count; ++i) {
         auto player = *(API::ManagedObject**)((uintptr_t)arr + ARRAY_DATA + 8ull * i);
@@ -852,7 +902,7 @@ void HotReload::refresh_provider_data(const ResMap& map) {
     static std::unordered_map<API::TypeDefinition*, ElementMethods> methods{};
 
     uint32_t replaced = 0;
-    const auto count = *(uint32_t*)((uintptr_t)arr + ARRAY_COUNT);
+    const auto count = array_count((API::ManagedObject*)arr);
     for (uint32_t i = 0; i < count; ++i) {
         auto data = *(API::ManagedObject**)((uintptr_t)arr + ARRAY_DATA + 8ull * i);
         if (data == nullptr) continue;
@@ -947,6 +997,7 @@ bool HotReload::effect_dependency(const TypeHandler* h) {
 // so the loose uvs (textures only) and efx referencing them are reloaded. When the same efx also references other files being reloaded in this batch (uvs, cascaded mdf2, etc.),
 // waits_for_effect_deps in the start loop makes it wait for those; the cascade on their completion merges with it so it loads only once
 void HotReload::cascade_effects(const Job& j) {
+    if (k_port_phase < 2) return; // efx / uvs are not handled in RE4R phase 1 (the referrer index is not built)
     if (!effect_dependency(j.handler)) return;
     static const auto uvs_handler = handler_for_ext(L"uvs");
     static const auto efx_handler = handler_for_ext(L"efx");
@@ -1330,7 +1381,7 @@ static void check_loader_hooks() {
     static uint32_t calls = 0;
     if (done || calls++ % 60 != 0) return;
     using StateFn = void (*)(int*, int*);
-    const auto m = GetModuleHandleW(L"file_hotreload.dll");
+    const auto m = GetModuleHandleW(L"re4_hot_reload.dll");
     const auto fn = m ? (StateFn)GetProcAddress(m, "loader_hook_state") : nullptr;
     if (fn == nullptr) { // Older loaders lack this export
         done = true;
@@ -1416,10 +1467,10 @@ bool read_u64_unaligned(uintptr_t addr, uint64_t& out) {
     return true;
 }
 
-// MeshMaterialResource +0x58 is the raw MDF data read at load (offsets relocated to addresses):
+// MeshMaterialResource +0x50 is the raw MDF data read at load (offsets relocated to addresses). RE4R value read in game 2026-12-02 (cha000_00.mdf2); MHWilds uses +0x58:
 //   +0x00 "MDF\0", +0x06 u16 material count; material headers from +0x10, 0x64 bytes each (mdf2.45):
 //   +0x14 u32 texture count, +0x3C texture header array, +0x54 mmtr path; texture headers are 0x20 bytes each, +0x10 texture path
-constexpr uintptr_t MDF_DATA = 0x58;
+constexpr uintptr_t MDF_DATA = 0x50;
 constexpr uint32_t MDF_MAGIC = 0x0046444D; // "MDF\0" (little-endian)
 constexpr uintptr_t MDF_MATERIALS = 0x10;
 constexpr uintptr_t MDF_MATERIAL_SIZE = 0x64;
@@ -1544,15 +1595,17 @@ bool fully_loaded(uintptr_t res) {
 }
 
 namespace {
-// Material objects of MeshMaterialResource (observed on 1.42.0.3): resource +0x68 array of material object pointers, +0x70 u32 count;
-// material object +0x50 mmtr resource, +0x58 texture entry array (each 0x10 bytes {u64 id, resource*}), +0x60 u32 count.
+// Material objects of MeshMaterialResource (RE4R, read in game 2026-12-02 on cha000_00.mdf2): resource +0x58 points to the material objects stored contiguously,
+// 0xE8 bytes each, one per material of the raw MDF data (MHWilds: +0x68 array of pointers, +0x70 count). Material object +0x30 points to its material header in the
+// raw data (used to verify the layout), +0x38 mmtr resource, +0x40 texture entry array (each 0x10 bytes {u64 id, resource*}), +0x48 u32 count (MHWilds +0x50/+0x58/+0x60).
 // The mdf2's own +0x39 is set only after a mesh uses it (set_Material), so "ready to swap in" is judged by its dependencies: all resources referenced by the material objects are fully loaded.
-// Returns known=false if the counts differ from the raw MDF data (material count, texture count per material)
-constexpr uintptr_t MDF_RES_MATERIALS = 0x68;
-constexpr uintptr_t MDF_RES_MATERIAL_COUNT = 0x70;
-constexpr uintptr_t MAT_OBJ_MMTR = 0x50;
-constexpr uintptr_t MAT_OBJ_TEXTURES = 0x58;
-constexpr uintptr_t MAT_OBJ_TEXTURE_COUNT = 0x60;
+// Returns known=false if the objects do not match the raw MDF data (material header pointer, texture count per material)
+constexpr uintptr_t MDF_RES_MATERIALS = 0x58;
+constexpr uintptr_t MAT_OBJ_SIZE = 0xE8;
+constexpr uintptr_t MAT_OBJ_HEADER = 0x30;
+constexpr uintptr_t MAT_OBJ_MMTR = 0x38;
+constexpr uintptr_t MAT_OBJ_TEXTURES = 0x40;
+constexpr uintptr_t MAT_OBJ_TEXTURE_COUNT = 0x48;
 constexpr uintptr_t TEX_ENTRY_SIZE = 0x10;
 constexpr uintptr_t TEX_ENTRY_RES = 0x08;
 
@@ -1566,17 +1619,20 @@ bool mdf2_deps(uintptr_t res, std::vector<uintptr_t>& mmtrs, std::vector<uintptr
     uintptr_t data = 0, mats = 0;
     uint32_t magic = 0, head = 0, count = 0;
     if (!safe_read_ptr(res + MDF_DATA, data) || data == 0 || !read_u32(data, magic) || magic != MDF_MAGIC || !read_u32(data + 4, head)) return false;
-    if (!safe_read_ptr(res + MDF_RES_MATERIALS, mats) || !read_u32(res + MDF_RES_MATERIAL_COUNT, count) || count != (head >> 16) || count == 0) return false;
+    count = head >> 16;
+    if (!safe_read_ptr(res + MDF_RES_MATERIALS, mats) || mats == 0 || count == 0 || count > 1024) return false;
     struct MatDeps {
         uintptr_t entries, mmtr;
         uint32_t n;
     };
     std::vector<MatDeps> deps(count);
     for (uint32_t m = 0; m < count; ++m) {
-        uintptr_t obj = 0;
+        const uintptr_t obj = mats + MAT_OBJ_SIZE * m;
+        const uintptr_t header = data + MDF_MATERIALS + MDF_MATERIAL_SIZE * m;
+        uintptr_t obj_header = 0;
         uint32_t raw_n = 0;
         auto& d = deps[m];
-        if (!safe_read_ptr(mats + 8ull * m, obj) || obj == 0 || !read_u32(data + MDF_MATERIALS + MDF_MATERIAL_SIZE * m + MAT_TEX_COUNT, raw_n) ||
+        if (!safe_read_ptr(obj + MAT_OBJ_HEADER, obj_header) || obj_header != header || !read_u32(header + MAT_TEX_COUNT, raw_n) ||
             !safe_read_ptr(obj + MAT_OBJ_TEXTURES, d.entries) || !read_u32(obj + MAT_OBJ_TEXTURE_COUNT, d.n) || d.n != raw_n ||
             !safe_read_ptr(obj + MAT_OBJ_MMTR, d.mmtr)) {
             return false;
@@ -1592,37 +1648,61 @@ bool mdf2_deps(uintptr_t res, std::vector<uintptr_t>& mmtrs, std::vector<uintptr
     return true;
 }
 
-// Resource second stage (0x140012500 on 1.42.0.3): calls resource vtable +0x50 (for textures, creating the render resource); on success sets +0x39 = 1 and returns true.
-// A mesh calls it for textures with +0x39 == 0 when building materials; textures newly loaded at runtime and not yet used by a mesh stay at +0x39 = 0
-// (observed 2026-11-01: a newly created loose texture becomes 0x0101 right after setMaterialTexture). A new mdf2 is swapped onto meshes only after its dependencies complete,
-// so call it once first for new textures in its materials whose data is fully read (+0x38), to avoid waiting on each other
+// Resource second stage. MHWilds has a function for it (0x140012500 on 1.42.0.3); RE4R inlines the same steps wherever it is needed (e.g. re4.exe 0x39F5CC6):
+//   cmp byte [res+39h],0; jne; mov rax,[res]; call [rax+40h]; test al,al; je; mov byte [res+39h],1
+// i.e. resource vtable +0x40 (MHWilds +0x50) creates the render resource for textures; on success +0x39 = 1.
+// A mesh does it for textures with +0x39 == 0 when building materials; textures newly loaded at runtime and not yet used by a mesh stay at +0x39 = 0.
+// A new mdf2 is swapped onto meshes only after its dependencies complete, so it is done once first for new textures in its materials whose data is fully read (+0x38).
+// The vtable slot is read from the inlined code (all sites must agree)
 using ResourceFinalizeFn = bool (*)(uintptr_t res);
-const uint8_t k_finalize_code[] = {0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0x8B, 0x01, 0xFF, 0x50, 0x50,
-                                   0x84, 0xC0, 0x74, 0x04, 0xC6, 0x46, 0x39, 0x01, 0x48, 0x83, 0xC4, 0x20, 0x5E, 0xC3};
+uint32_t g_finalize_slot = 0;
+
+// The engine's inlined steps; only called through call_finalize (SEH)
+bool finalize_inline(uintptr_t res) {
+    if (*(volatile uint8_t*)(res + 0x39) != 0) return true;
+    const auto vt = *(const uintptr_t*)res;
+    const auto f = *(bool (**)(uintptr_t))(vt + g_finalize_slot);
+    if (!f(res)) return false;
+    *(volatile uint8_t*)(res + 0x39) = 1;
+    return true;
+}
 
 ResourceFinalizeFn resource_finalize_fn() {
     static const auto fn = []() -> ResourceFinalizeFn {
+        // 80 7B 39 00  cmp byte [rbx+39h],0 / 75 ?? jne / 48 8B 03 mov rax,[rbx] / 48 8B CB mov rcx,rbx / FF 50 ?? call [rax+slot] / 84 C0 74 ?? / C6 43 39 01
+        static const int pat[] = {0x80, 0x7B, 0x39, 0x00, 0x75, -1, 0x48, 0x8B, 0x03, 0x48, 0x8B, 0xCB, 0xFF, 0x50, -1, 0x84, 0xC0, 0x74, -1, 0xC6, 0x43, 0x39, 0x01};
+        constexpr size_t n = sizeof(pat) / sizeof(pat[0]);
         const auto base = (uintptr_t)GetModuleHandleW(nullptr);
         const auto nt = (PIMAGE_NT_HEADERS)(base + ((PIMAGE_DOS_HEADER)base)->e_lfanew);
         auto section = IMAGE_FIRST_SECTION(nt);
-        uintptr_t found = 0;
-        int matches = 0;
+        int matches = 0, disagree = 0;
+        uint32_t slot = 0;
         for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section) {
             if ((section->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
             const auto start = (const uint8_t*)(base + section->VirtualAddress);
             const size_t size = section->Misc.VirtualSize;
-            for (size_t k = 0; k + sizeof(k_finalize_code) <= size; k += 16) { // Functions are 16-byte aligned
-                if (memcmp(start + k, k_finalize_code, sizeof(k_finalize_code)) == 0) {
-                    found = (uintptr_t)(start + k);
-                    ++matches;
+            for (size_t k = 0; k + n <= size; ++k) {
+                if (start[k] != 0x80) continue;
+                size_t j = 1;
+                for (; j < n; ++j) {
+                    if (pat[j] >= 0 && start[k + j] != (uint8_t)pat[j]) break;
+                }
+                if (j != n) continue;
+                const uint32_t sl = start[k + 14];
+                if (matches++ == 0) {
+                    slot = sl;
+                } else if (sl != slot) {
+                    ++disagree;
                 }
             }
         }
-        if (matches != 1) {
-            log_disabled("  Resource completion function not found (signature matched %d times); mdf2 referencing textures newly loaded while the game runs will not take effect", matches);
+        if (matches == 0 || disagree != 0 || slot == 0 || (slot & 7) != 0) {
+            log_disabled("  Resource completion code not found (signature matched %d times, %d with another vtable slot); mdf2 referencing textures newly loaded while the game runs will not take effect",
+                         matches, disagree);
             return nullptr;
         }
-        return (ResourceFinalizeFn)found;
+        g_finalize_slot = slot;
+        return &finalize_inline;
     }();
     return fn;
 }
@@ -1917,8 +1997,8 @@ uintptr_t HotReload::refresh_meshes(const std::wstring& path, uintptr_t new_res,
     static const auto mesh_slot = resource_slot_offset(mm.get_mesh);
     static const auto material_slot = resource_slot_offset(mm.get_material);
     const auto slot = is_mesh ? mesh_slot : material_slot;
-    const auto count = *(uint32_t*)((uintptr_t)arr + ARRAY_COUNT);
-    uint32_t refreshed = 0, kept_enable = 0, kept_parts = 0, kept_vars = 0, kept_tex = 0, unparsed = 0, effect_meshes = 0;
+    const auto count = array_count((API::ManagedObject*)arr);
+    uint32_t refreshed = 0, kept_enable = 0, kept_parts = 0, kept_vars = 0, kept_tex = 0, unparsed = 0, effect_meshes = 0, skinned = 0;
     std::vector<std::wstring> kept_names{};
     std::unordered_set<API::ManagedObject*> touched_gos{}; // Objects whose meshes had their mesh/material swapped
     // Read each resource's path and parse its raw data only once
@@ -2003,7 +2083,23 @@ uintptr_t HotReload::refresh_meshes(const std::wstring& path, uintptr_t new_res,
             setter->invoke(mesh, {(void*)new_holder});
             ++refreshed;
             static const auto get_go = tdb->find_method("via.Component", "get_GameObject");
-            if (const auto go = get_go ? get_go->call<API::ManagedObject*>(vm, mesh) : nullptr) touched_gos.insert(go);
+            const auto go = get_go ? get_go->call<API::ManagedObject*>(vm, mesh) : nullptr;
+            if (go != nullptr) touched_gos.insert(go);
+            // RE4R: a skinned mesh is drawn through the via.render.ComputeSkinning on the same object, which keeps its own mesh resource;
+            // it must get the new mesh in the same frame as setMesh
+            if (is_mesh && go != nullptr) {
+                static const auto get_component = tdb->find_method("via.GameObject", "getComponent(System.Type)");
+                static const auto skin_type = api->typeof("via.render.ComputeSkinning");
+                static const auto skin_set = [&] {
+                    auto m = tdb->find_method("via.render.ComputeSkinning", "set_Mesh(via.render.MeshResourceHolder)");
+                    return m != nullptr ? m : tdb->find_method("via.render.ComputeSkinning", "set_Mesh");
+                }();
+                if (get_component != nullptr && skin_type != nullptr && skin_set != nullptr) {
+                    if (const auto skin = get_component->call<API::ManagedObject*>(vm, go, skin_type)) {
+                        if (!skin_set->invoke(skin, {(void*)new_holder}).exception_thrown) ++skinned;
+                    }
+                }
+            }
             kept_enable += restore_flags(mm.enable_count, mm.get_enable, mm.set_enable, mesh, vm, enable);
             kept_parts += restore_flags(mm.parts_count, mm.get_parts, mm.set_parts, mesh, vm, parts);
             // Write back the runtime state
@@ -2090,6 +2186,7 @@ uintptr_t HotReload::refresh_meshes(const std::wstring& path, uintptr_t new_res,
                      (kept_vars + kept_tex > kept_names.size() ? " etc." : "") + ")";
         }
         if (unparsed > 0) extra += "; " + std::to_string(unparsed) + " meshes: old/new mdf2 could not be parsed, runtime material parameters not kept";
+        if (skinned > 0) extra += ", compute skinning switched: " + std::to_string(skinned);
         log("  Meshes using it in the scene: %u switched to the new %s%s", refreshed, is_mesh ? "mesh" : "material", extra.c_str());
     }
     if (effect_meshes > 0) log("  Effect-generated meshes: %u not replaced; the effects use the new file when they regenerate", effect_meshes);
@@ -2227,11 +2324,12 @@ const PropertyIndex& property_index() {
 uint32_t HotReload::refresh_components(const Job& j) {
     const std::string_view type{j.handler->resource_type};
     const bool chain = type == "via.motion.Chain2Resource";
+    const bool re4_chain = type == "via.motion.ChainResource";
     const bool clsp = type == "via.character.CollisionShapePresetResource";
     const bool cloth = type == "via.dynamics.GpuCloth2Resource" || type == "via.dynamics.GpuClothResource";
     const bool motlist = type == "via.motion.MotionListResource";
     const bool by_property = holder_property_type(type);
-    if (!chain && !clsp && !cloth && !motlist && !by_property) return 0;
+    if (!chain && !re4_chain && !clsp && !cloth && !motlist && !by_property) return 0;
     const auto& api = API::get();
     const auto tdb = api->tdb();
     const auto vm = api->get_vm_context();
@@ -2257,7 +2355,7 @@ uint32_t HotReload::refresh_components(const Job& j) {
         std::vector<API::ManagedObject*> out{};
         auto arr = find_components->call<API::ManagedObject*>(vm, scene, api->typeof(t));
         if (arr == nullptr) return out;
-        const auto count = *(uint32_t*)((uintptr_t)arr + ARRAY_COUNT);
+        const auto count = array_count((API::ManagedObject*)arr);
         for (uint32_t i = 0; i < count; ++i) {
             if (auto c = *(API::ManagedObject**)((uintptr_t)arr + ARRAY_DATA + 8ull * i)) out.push_back(c);
         }
@@ -2266,7 +2364,20 @@ uint32_t HotReload::refresh_components(const Job& j) {
     const std::vector<void*> no_args{};
     uint32_t refreshed = 0;
     const char* what = "";
-    if (chain) {
+    if (re4_chain) {
+        // RE4R: via.motion.Chain.set_ChainAsset swaps the chain asset in place
+        what = "chains (Chain)";
+        static const auto get = tdb->find_method("via.motion.Chain", "get_ChainAsset");
+        static const auto set = tdb->find_method("via.motion.Chain", "set_ChainAsset(via.motion.ChainResourceHolder)");
+        if (!get || !set) {
+            log_disabled("  via.motion.Chain get_ChainAsset / set_ChainAsset(via.motion.ChainResourceHolder) not found, chains in use are not refreshed");
+            return 0;
+        }
+        for (auto c : components("via.motion.Chain")) {
+            if (!matches(holder_resource(get->invoke(c, no_args)))) continue;
+            if (auto h = new_holder(); h && !set->invoke(c, {h}).exception_thrown) ++refreshed;
+        }
+    } else if (chain) {
         what = "chains (Chain2)";
         static const auto get = tdb->find_method("via.motion.Chain2", "get_ChainAsset");
         static const auto set = tdb->find_method("via.motion.Chain2", "set_ChainAsset(via.motion.Chain2ResourceHolder)");
@@ -2645,7 +2756,6 @@ void HotReload::update_motlist_versions(const Job& j) {
 // walking with a path filter cost about 13 ms per call (measured 2026-11-15), which added up to a long frame when a whole mod set was saved
 void HotReload::cascade_prefabs(const std::vector<const Job*>& jobs) {
     constexpr uintptr_t PREFAB_DEPS = 0x68, PREFAB_DEPS_COUNT = 0x70, PREFAB_USERDATA = 0x80, PREFAB_USERDATA_COUNT = 0x88;
-    constexpr uintptr_t USERDATA_ROOT = 0x88;
     static const auto pfb = handler_for_ext(L"pfb");
     if (pfb == nullptr) return;
     // Old resource (or old .user root object) -> path of the job that replaced it
@@ -2737,7 +2847,7 @@ void HotReload::cascade_cached(const Job& j) {
             auto scene = get_scene ? get_scene->call<API::ManagedObject*>(vm, api->get_native_singleton("via.SceneManager")) : nullptr;
             auto arr = scene && find_components && mm.get_material ? find_components->call<API::ManagedObject*>(vm, scene, api->typeof("via.render.Mesh")) : nullptr;
             if (arr == nullptr) return;
-            const auto count = *(uint32_t*)((uintptr_t)arr + ARRAY_COUNT);
+            const auto count = array_count((API::ManagedObject*)arr);
             for (uint32_t i = 0; i < count; ++i) {
                 auto mesh = *(API::ManagedObject**)((uintptr_t)arr + ARRAY_DATA + 8ull * i);
                 auto holder = mesh ? mm.get_material->call<API::ManagedObject*>(vm, mesh) : nullptr;
@@ -2771,7 +2881,6 @@ void HotReload::cascade_cached(const Job& j) {
 }
 
 bool HotReload::update_userdata(const Job& j) {
-    constexpr uintptr_t USERDATA_ROOT = 0x88;
     std::vector<uint8_t> data{};
     if (const auto file = natives_file(j.path); !file.empty()) {
         std::ifstream in{file, std::ios::binary};
@@ -2883,8 +2992,8 @@ void HotReload::finish_cached(const Job& j) {
         // old_in_cache: commit_new left the old resource in the cache (see commit_new), the new one was never visible to the game
         const bool old_still_cached = j.old_in_cache;
         if (in_place && (old_still_cached || ResourceCache::replace(j.new_res, j.old_res))) {
-            // The plugin keeps no reference to the old resource: a .user resource lives only as long as its root object (the root holds the resource, resource +0x88 does not hold the root).
-            // Holding the resource without the root kept it in the cache after the game released the root, with +0x88 pointing to a freed object; the next load of the path
+            // The plugin keeps no reference to the old resource: a .user resource lives only as long as its root object (the root holds the resource, resource USERDATA_ROOT does not hold the root).
+            // Holding the resource without the root kept it in the cache after the game released the root, with USERDATA_ROOT pointing to a freed object; the next load of the path
             // (e.g. putting the helmet back on in the equipment preview) got that resource (observed 2026-11-15: "old resource has no userdata root object" after switching the helmet away)
             if (const auto it = m_cached.find(key); it != m_cached.end()) {
                 release_resource(it->second); // May be the old resource itself (from an earlier cache-only update, with its root held by the plugin)
@@ -2923,6 +3032,10 @@ void HotReload::finish_cached(const Job& j) {
             for (const auto& p : paths) enqueue(p, motlist, L"dependency " + j.path);
         }
     }
+    if (std::string_view{j.handler->resource_type} == "via.motion.SkeletonResource") {
+        auto run = [&] { update_skeleton(j); };
+        if (const auto code = seh_call(run); code != 0) log("  Error while writing the skeleton in use (exception 0x%08lX), skipped", code);
+    }
     // Other cache-only types were checked for the whole batch in finish_jobs; a .user gets here only when it fell back to a cache-only update
     if (m_cfg.cascade && std::string_view{j.handler->resource_type} == "via.UserDataResource") {
         auto run = [&] { cascade_prefabs({&j}); };
@@ -2939,9 +3052,9 @@ void HotReload::finish_cached(const Job& j) {
     const bool is_mdf2 = type == "via.render.MeshMaterialResource";
     const bool refresh = is_mdf2 || type == "via.render.MeshResource";
     // mdf2/mesh refresh scene meshes; textures replace the textures in scene meshes slot by slot, mmtr refreshes through the cascaded mdf2 reload; other types only affect later loads
-    const bool component_live = type == "via.motion.Chain2Resource" || type == "via.character.CollisionShapePresetResource" ||
+    const bool component_live = type == "via.motion.Chain2Resource" || type == "via.motion.ChainResource" || type == "via.character.CollisionShapePresetResource" ||
                                 type == "via.dynamics.GpuCloth2Resource" || type == "via.dynamics.GpuClothResource" ||
-                                type == "via.motion.MotionListResource" || type == "via.render.RenderTargetTextureResource";
+                                type == "via.motion.MotionListResource" || type == "via.render.RenderTargetTextureResource" || type == "via.motion.SkeletonResource";
     const bool live = refresh || component_live || type == "via.render.TextureResource" || type == "via.render.MasterMaterialResource" ||
                       type == "via.motion.MotionResource" || type == "via.gui.GUIResource" || type == "via.physics.RequestSetColliderResource";
     log("  %s: cache updated (%s); later loads and spawns use the new file%s%s%s%s", narrow(j.path).c_str(), j.handler->resource_type,
@@ -2981,7 +3094,7 @@ void HotReload::start_gui_update(const Job& j) {
     const auto key = ResourceCache::normalize(j.path);
     PendingGui p{};
     p.path = j.path;
-    const auto count = *(uint32_t*)((uintptr_t)arr + ARRAY_COUNT);
+    const auto count = array_count((API::ManagedObject*)arr);
     for (uint32_t i = 0; i < count; ++i) {
         const auto gui = *(uintptr_t*)((uintptr_t)arr + ARRAY_DATA + 8ull * i);
         const auto res = PrefabLive::gui_resource(gui);
@@ -3162,17 +3275,17 @@ void HotReload::finish_gui_update(PendingGui& p) {
     p.lives.clear();
 }
 
-// Offset verification of managed objects, the component chain, the type database and .user root objects (UserDataResource +0x88). Needs enough objects in the scene as samples;
+// Offset verification of managed objects, the component chain, the type database and .user root objects (UserDataResource +0x80). Needs enough objects in the scene as samples;
 // with too few samples it retries every 120 frames (live pfb writes, component raw pointer rewriting, reference redirection and .user reloads are disabled meanwhile)
 void HotReload::check_layouts() {
     const auto r = PrefabLive::check_layout();
-    // .user root objects: for .user resources ready in the cache, +0x88 should be an object derived from via.UserData
+    // .user root objects: for .user resources ready in the cache, +0x80 should be an object derived from via.UserData
     uint32_t tested = 0, bad = 0;
     for (const auto& e : ResourceCache::list(L".user", 256)) {
         if (!e.ready) continue;
         ++tested;
         uintptr_t root = 0;
-        bool ok = safe_read_ptr(e.resource + 0x88, root) && managed_object_safe(root);
+        bool ok = safe_read_ptr(e.resource + USERDATA_ROOT, root) && managed_object_safe(root);
         if (ok) {
             ok = false;
             for (auto t = ((API::ManagedObject*)root)->get_type_definition(); t != nullptr && !ok; t = t->get_parent_type()) {
@@ -3193,8 +3306,9 @@ void HotReload::check_layouts() {
     log("Layout check: .user root objects: %s (sampled %u%s)", user_ok ? "passed" : "FAILED", tested,
         bad > 0 ? (", mismatched: " + std::to_string(bad)).c_str() : "");
     // .user writes compare fields through Differ using each type's deserialization sequence and reflected variable table, so .user is not reloaded either if the type info structure check fails
-    m_userdata_layout_ok = user_ok && r.type_info;
-    if (!r.managed) {
+    m_userdata_layout_ok = user_ok && r.type_info && r.managed;
+    // RE4R phase 1 + .user: a failed managed object check turns off only .user reload (mesh/mdf2/tex/chain/mmtr do not use these structures)
+    if (!r.managed && k_port_phase >= 2) {
         log("Managed object layout check failed, plugin disabled");
         m_failed = true;
     }
@@ -3204,7 +3318,7 @@ void HotReload::check_layouts() {
     }
     if (!user_ok) crash_trace_note("Layout check: .user root objects: FAILED (sampled %u, mismatched: %u)", tested, bad);
     std::string off{};
-    if (!r.managed) off += "whole plugin, ";
+    if (!r.managed && k_port_phase >= 2) off += "whole plugin, ";
     if (!r.components || !r.type_info || !r.component_flags) off += "pfb live writes, ";
     if (!r.components) off += "component raw pointer rewriting, ";
     if (!r.tdb_impl) off += "reference redirection after component rebuilds, ";
@@ -3341,6 +3455,37 @@ void HotReload::shutdown() {
     log("Core unloaded");
 }
 
+// Diagnostics for stuck loads: log paths where the path-hash hook replaced REFramework's loose decision with the pak hash, and, every 10 seconds,
+// cached resources that have stayed not-loaded (+0x38 == 0) for more than 10 seconds (each path logged once)
+static void diagnose_loading(uint64_t frame) {
+    static const auto take = [] {
+        const auto m = GetModuleHandleW(L"re4_hot_reload.dll");
+        return m ? (bool (*)(wchar_t*, uint32_t))GetProcAddress(m, "loader_take_fallback") : nullptr;
+    }();
+    if (take != nullptr) {
+        wchar_t buf[520];
+        for (int i = 0; i < 16 && take(buf, 520); ++i) {
+            log("Path hash: REFramework marked %s as loose but it is not on disk; returned the pak hash instead", narrow(buf).c_str());
+        }
+    }
+    static auto last = GetTickCount64();
+    const auto now = GetTickCount64();
+    if (now - last < 10000) return;
+    last = now;
+    static std::unordered_set<uint64_t> pending{};
+    static std::unordered_set<uint64_t> reported{};
+    std::unordered_set<uint64_t> current{};
+    for (const auto& e : ResourceCache::list(L"", SIZE_MAX)) {
+        if (e.ready) continue;
+        current.insert(e.key);
+        if (pending.contains(e.key) && reported.size() < 200 && reported.insert(e.key).second) {
+            log("Load diagnostics: %s has not finished loading for over 10 s (resource %llx)", narrow(e.path).c_str(), (unsigned long long)e.resource);
+        }
+    }
+    pending = std::move(current);
+    (void)frame;
+}
+
 void HotReload::frame_body() {
     if (m_failed) return;
     if (!m_initialized) {
@@ -3359,6 +3504,14 @@ void HotReload::frame_body() {
     release_deferred(false);
     if (m_frame % 60 == 0) reap_retired();
     PrefabLive::update();
+    diagnose_loading(m_frame);
+    if (!m_skeleton_checks.empty()) {
+        auto run = [&] { check_skeletons(); };
+        if (const auto code = seh_call(run); code != 0) {
+            log("Skeleton check: error (exception 0x%08lX), skipped", code);
+            m_skeleton_checks.clear();
+        }
+    }
     collect_changes();
 
     for (auto it = m_scans.begin(); it != m_scans.end();) {
@@ -3669,3 +3822,335 @@ void HotReload::frame_body() {
 }
 
 }
+
+namespace hr {
+namespace {
+// via.motion.SkeletonResource (RE4R .skeleton.5): resource +0x58 points to the loaded file, laid out as on disk with offsets turned into pointers:
+// "skln" at +4, bone table pointer +0x10, bone count +0x20; 0x40 bytes per bone: name (wchar_t*) +0, hash +8, parent index (int16) +0xC,
+// rotation (quaternion) +0x10, position +0x20, scale +0x2C. Measured 2026-12-02: the player's DummySkeleton holds this resource and its 179 joints equal the table
+constexpr uintptr_t SKELETON_DATA = 0x58;
+constexpr uintptr_t SKLN_BONES = 0x10;
+constexpr uintptr_t SKLN_COUNT = 0x20;
+constexpr uintptr_t BONE_SIZE = 0x40;
+constexpr uintptr_t BONE_HASH = 0x08;
+constexpr uintptr_t BONE_PARENT = 0x0C;
+constexpr uintptr_t BONE_XFORM = 0x10;
+constexpr size_t BONE_XFORM_SIZE = 0x28; // rotation 16 + position 12 + scale 12
+
+bool safe_read_bytes(uintptr_t addr, void* out, size_t size) {
+    __try {
+        memcpy(out, (const void*)addr, size);
+        return true;
+    } __except (read_fault_filter(GetExceptionInformation())) {
+        return false;
+    }
+}
+
+struct SkeletonTable {
+    uintptr_t bones{};
+    uint32_t count{};
+};
+
+bool read_skeleton(uintptr_t res, SkeletonTable& t) {
+    uintptr_t data = 0;
+    uint32_t magic = 0;
+    if (res == 0 || !safe_read_ptr(res + SKELETON_DATA, data) || data == 0 || !read_u32(data + 4, magic) || magic != 0x6E6C6B73) return false;
+    return safe_read_ptr(data + SKLN_BONES, t.bones) && t.bones != 0 && read_u32(data + SKLN_COUNT, t.count) && t.count > 0 && t.count < 4096;
+}
+
+std::wstring bone_name(uintptr_t bone) {
+    uintptr_t p = 0;
+    if (!safe_read_ptr(bone, p) || p == 0) return {};
+    std::wstring out{};
+    for (int i = 0; i < 128; ++i) {
+        uint16_t c = 0;
+        if (!safe_read_bytes(p + 2ull * i, &c, 2) || c == 0) break;
+        out.push_back((wchar_t)c);
+    }
+    return out;
+}
+
+// Rest pose of a bone (rotation quaternion x,y,z,w and position); scale is left out of model-space composition (rest scales of character skeletons are 1)
+struct BonePose {
+    float rot[4]{0, 0, 0, 1};
+    float pos[3]{};
+};
+
+BonePose pose_of(const uint8_t* xform) {
+    BonePose p{};
+    memcpy(p.rot, xform, 16);
+    memcpy(p.pos, xform + 16, 12);
+    return p;
+}
+
+BonePose read_pose(uintptr_t bone) {
+    uint8_t x[BONE_XFORM_SIZE]{};
+    if (!safe_read_bytes(bone + BONE_XFORM, x, sizeof(x))) return {};
+    return pose_of(x);
+}
+
+void quat_mul(const float* a, const float* b, float* out) {
+    const float x = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
+    const float y = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
+    const float z = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
+    const float w = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
+    out[0] = x, out[1] = y, out[2] = z, out[3] = w;
+}
+
+void quat_rotate(const float* q, const float* v, float* out) {
+    const float p[4]{v[0], v[1], v[2], 0}, c[4]{-q[0], -q[1], -q[2], q[3]};
+    float t[4]{}, r[4]{};
+    quat_mul(q, p, t);
+    quat_mul(t, c, r);
+    out[0] = r[0], out[1] = r[1], out[2] = r[2];
+}
+
+// parent (model space) * local
+BonePose compose(const BonePose& parent, const BonePose& local) {
+    BonePose w{};
+    quat_mul(parent.rot, local.rot, w.rot);
+    float v[3]{};
+    quat_rotate(parent.rot, local.pos, v);
+    for (int i = 0; i < 3; ++i) w.pos[i] = parent.pos[i] + v[i];
+    return w;
+}
+
+// Local pose that puts a child of parent (model space) at target (model space)
+BonePose relative(const BonePose& parent, const BonePose& target) {
+    const float inv[4]{-parent.rot[0], -parent.rot[1], -parent.rot[2], parent.rot[3]};
+    BonePose l{};
+    quat_mul(inv, target.rot, l.rot);
+    const float d[3]{target.pos[0] - parent.pos[0], target.pos[1] - parent.pos[1], target.pos[2] - parent.pos[2]};
+    quat_rotate(inv, d, l.pos);
+    const float len = std::sqrt(l.rot[0] * l.rot[0] + l.rot[1] * l.rot[1] + l.rot[2] * l.rot[2] + l.rot[3] * l.rot[3]);
+    if (len > 0) for (auto& c : l.rot) c /= len;
+    return l;
+}
+
+uint32_t bone_hash(const SkeletonTable& t, int32_t i) {
+    uint32_t h = 0;
+    if (i < 0 || (uint32_t)i >= t.count || !read_u32(t.bones + BONE_SIZE * i + BONE_HASH, h)) return 0;
+    return h;
+}
+
+int32_t bone_parent(const SkeletonTable& t, uint32_t i) {
+    int16_t p = -1;
+    if (!safe_read_bytes(t.bones + BONE_SIZE * i + BONE_PARENT, &p, 2)) return -1;
+    return p;
+}
+} // namespace
+
+// Skeleton resources of the same path used by DummySkeleton components in the scene. After an earlier reload the cache holds the new resource while characters
+// keep the one they were built with (observed 2026-12-02: the second save wrote only into the cached copy, "characters using it: 0")
+std::vector<uintptr_t> scene_skeletons(const std::wstring& key) {
+    const auto& api = API::get();
+    const auto tdb = api->tdb();
+    const auto vm = api->get_vm_context();
+    static const auto get_scene = tdb->find_method("via.SceneManager", "get_CurrentScene");
+    static const auto find_components = tdb->find_method("via.Scene", "findComponents(System.Type)");
+    static const auto get_holder = tdb->find_method("via.motion.DummySkeleton", "get_SkeletonResourceHandle");
+    std::vector<uintptr_t> out{};
+    auto scene = get_scene ? get_scene->call<API::ManagedObject*>(vm, api->get_native_singleton("via.SceneManager")) : nullptr;
+    auto arr = scene && find_components ? find_components->call<API::ManagedObject*>(vm, scene, api->typeof("via.motion.DummySkeleton")) : nullptr;
+    const auto count = arr && get_holder ? array_count((API::ManagedObject*)arr) : 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto comp = *(uintptr_t*)((uintptr_t)arr + ARRAY_DATA + 8ull * i);
+        const auto res = comp ? holder_resource(get_holder->invoke((API::ManagedObject*)comp, std::vector<void*>{})) : 0;
+        ResourceEntry e{};
+        if (res == 0 || std::find(out.begin(), out.end(), res) != out.end() || !ResourceCache::read_entry(res, e) || ResourceCache::normalize(e.path) != key) continue;
+        out.push_back(res);
+    }
+    return out;
+}
+
+// Motion takes a copy of the skeleton rest pose when the character is built and poses joints from it every frame; writing the skeleton table alone changes only
+// Joint.BaseLocalPosition. Motion.resetSekeleton() (engine spelling) rebuilds that copy (measured 2026-12-02 through MCP on the player: SkeletonConstructCount 1 -> 2,
+// UniversalToolCase_s and Head took the new positions, no crash). Returns the number of Motion components reset
+uint32_t reset_motion_skeletons(const std::vector<uintptr_t>& skeletons) {
+    const auto& api = API::get();
+    const auto tdb = api->tdb();
+    const auto vm = api->get_vm_context();
+    static const auto get_scene = tdb->find_method("via.SceneManager", "get_CurrentScene");
+    static const auto find_components = tdb->find_method("via.Scene", "findComponents(System.Type)");
+    static const auto get_holder = tdb->find_method("via.motion.DummySkeleton", "get_SkeletonResourceHandle");
+    static const auto get_go = tdb->find_method("via.Component", "get_GameObject");
+    static const auto get_component = tdb->find_method("via.GameObject", "getComponent(System.Type)");
+    static const auto reset = tdb->find_method("via.motion.Motion", "resetSekeleton");
+    static const auto motion_type = api->typeof("via.motion.Motion");
+    if (!get_scene || !find_components || !get_holder || !get_go || !get_component || !reset || !motion_type) return 0;
+    auto scene = get_scene->call<API::ManagedObject*>(vm, api->get_native_singleton("via.SceneManager"));
+    auto arr = scene ? find_components->call<API::ManagedObject*>(vm, scene, api->typeof("via.motion.DummySkeleton")) : nullptr;
+    const auto count = arr ? array_count((API::ManagedObject*)arr) : 0;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto comp = *(uintptr_t*)((uintptr_t)arr + ARRAY_DATA + 8ull * i);
+        if (comp == 0) continue;
+        const auto res = holder_resource(get_holder->invoke((API::ManagedObject*)comp, std::vector<void*>{}));
+        if (std::find(skeletons.begin(), skeletons.end(), res) == skeletons.end()) continue;
+        const auto go = get_go->call<API::ManagedObject*>(vm, (API::ManagedObject*)comp);
+        const auto motion = go ? get_component->call<API::ManagedObject*>(vm, go, motion_type) : nullptr;
+        if (motion == nullptr) continue;
+        if (!reset->invoke(motion, std::vector<void*>{}).exception_thrown) ++n;
+    }
+    return n;
+}
+
+void HotReload::update_skeleton(const Job& j) {
+    const auto path = narrow(j.path);
+    SkeletonTable n{};
+    if (!read_skeleton(j.new_res, n)) {
+        log("  %s: new skeleton data unreadable (resource +0x58), cache updated only; reload a save to use the new file", path.c_str());
+        return;
+    }
+    std::unordered_map<uint32_t, uint32_t> by_hash{};
+    for (uint32_t k = 0; k < n.count; ++k) by_hash.emplace(bone_hash(n, (int32_t)k), k);
+    auto targets = scene_skeletons(ResourceCache::normalize(j.path));
+    if (std::find(targets.begin(), targets.end(), j.old_res) == targets.end()) targets.push_back(j.old_res);
+    uint32_t written = 0, changed_max = 0, added_max = 0;
+    bool logged_structure = false, structure_changed = false;
+    SkeletonCheck check{};
+    for (const auto res : targets) {
+        if (res == j.new_res) continue;
+        SkeletonTable o{};
+        if (!read_skeleton(res, o)) continue;
+        // Bones of the skeleton in use, matched to the new file by name hash. "Fake head" skeletons (used to correct animations) insert extra "_end" bones between body bones,
+        // so switching between such a skeleton and one without them changes the parents of body bones (observed 2026-12-02: Hip -> Hip_endL -> L_Thigh in use,
+        // Hip -> L_Thigh in the new file; 105 of 179 missing, 46 under another parent).
+        // A bone missing from the new file keeps its values. A bone present in both is placed at its rest pose in model space from the new file: when its parent is the same and
+        // that parent already matches the new file, the local transform is copied as is; otherwise the local transform is solved against the parent in use
+        std::vector<int32_t> match(o.count, -1);
+        std::string missing{};
+        uint32_t n_missing = 0, n_moved = 0;
+        for (uint32_t i = 0; i < o.count; ++i) {
+            const auto it = by_hash.find(bone_hash(o, (int32_t)i));
+            if (it == by_hash.end()) {
+                if (n_missing++ < 16) missing += (missing.empty() ? "" : ", ") + narrow(bone_name(o.bones + BONE_SIZE * i));
+                continue;
+            }
+            match[i] = (int32_t)it->second;
+            if (bone_hash(o, bone_parent(o, i)) != bone_hash(n, bone_parent(n, it->second))) ++n_moved;
+        }
+        if ((n_missing > 0 || n_moved > 0) && !logged_structure) {
+            logged_structure = true;
+            if (n_missing > 0) log("  %s: the new file lacks %u bones of the skeleton in use, kept as they are (%s%s)", path.c_str(), n_missing, missing.c_str(), n_missing > 16 ? ", ..." : "");
+            if (n_moved > 0) log("  %s: %u bones are under another parent in the new file, placed by their model-space rest pose", path.c_str(), n_moved);
+        }
+        // Model-space rest poses of the new file
+        std::vector<BonePose> nw(n.count);
+        std::vector<uint8_t> nw_done(n.count, 0);
+        std::function<const BonePose&(uint32_t)> new_world = [&](uint32_t k) -> const BonePose& {
+            if (nw_done[k]) return nw[k];
+            nw_done[k] = 1; // Cycle guard: a malformed parent chain ends at this bone
+            const auto local = read_pose(n.bones + BONE_SIZE * k);
+            const auto pk = bone_parent(n, k);
+            nw[k] = pk >= 0 && (uint32_t)pk < n.count && (uint32_t)pk != k ? compose(new_world((uint32_t)pk), local) : local;
+            return nw[k];
+        };
+        // Skeleton in use, updated parent first. exact: the bone's model-space pose equals the new file's (so a child under the same parent copies its local transform)
+        std::vector<BonePose> ow(o.count);
+        std::vector<uint8_t> state(o.count, 0), exact(o.count, 0);
+        uint32_t changed = 0;
+        std::function<void(uint32_t)> place = [&](uint32_t i) {
+            if (state[i]) return;
+            state[i] = 1;
+            const auto pi = bone_parent(o, i);
+            const bool has_parent = pi >= 0 && (uint32_t)pi < o.count && (uint32_t)pi != i;
+            if (has_parent) place((uint32_t)pi);
+            const auto dst = o.bones + BONE_SIZE * i + BONE_XFORM;
+            uint8_t a[BONE_XFORM_SIZE]{}, b[BONE_XFORM_SIZE]{};
+            if (!safe_read_bytes(dst, a, sizeof(a))) return;
+            memcpy(b, a, sizeof(b));
+            const auto k = match[i];
+            if (k >= 0 && safe_read_bytes(n.bones + BONE_SIZE * k + BONE_XFORM, b, sizeof(b))) {
+                const auto pk = bone_parent(n, (uint32_t)k);
+                const bool same_parent = has_parent ? (pk >= 0 && bone_hash(o, pi) == bone_hash(n, pk) && exact[pi]) : pk < 0;
+                if (!same_parent) {
+                    // Solve the local transform so the bone lands on its new model-space rest pose; scale stays the new file's local scale
+                    const auto target = new_world((uint32_t)k);
+                    const auto local = has_parent ? relative(ow[pi], target) : target;
+                    memcpy(b, local.rot, 16);
+                    memcpy(b + 16, local.pos, 12);
+                }
+                exact[i] = 1;
+            }
+            ow[i] = has_parent ? compose(ow[pi], pose_of(b)) : pose_of(b);
+            if (memcmp(a, b, sizeof(a)) == 0) return;
+            memcpy((void*)dst, b, sizeof(b));
+            ++changed;
+            // The check reads the last bone whose position changed (the first ones are root/Hip, which the motion drives)
+            if (memcmp(a + 16, b + 16, 12) != 0) {
+                check.bone = bone_name(o.bones + BONE_SIZE * i);
+                memcpy(check.pos, b + 16, 12);
+            }
+        };
+        for (uint32_t i = 0; i < o.count; ++i) place(i);
+        ++written;
+        changed_max = std::max(changed_max, changed);
+        const auto present = o.count - n_missing;
+        added_max = std::max(added_max, n.count > present ? n.count - present : 0u);
+        if (n_missing > 0 || n_moved > 0) structure_changed = true;
+        API::get()->sdk()->resource->add_ref((REFrameworkResourceHandle)res);
+        check.res.push_back(res);
+    }
+    const auto reset = check.res.empty() ? 0 : reset_motion_skeletons(check.res);
+    if (written > 0) {
+        log("  %s: motion rest pose rebuilt for %u characters (Motion.resetSekeleton)", path.c_str(), reset);
+        auto added_note = added_max > 0 ? "; " + std::to_string(added_max) + " bones new in the file appear after reloading a save" : std::string{};
+        if (structure_changed) added_note += "; the bone structure differs, reload a save for the exact result";
+        log("  %s: rotation/position/scale of %u bones written to %u skeleton(s) in use%s", path.c_str(), changed_max, written, added_note.c_str());
+    }
+    if (check.res.empty()) return;
+    if (check.bone.empty()) {
+        for (const auto r : check.res) API::get()->sdk()->resource->release((REFrameworkResourceHandle)r);
+        return;
+    }
+    check.path = j.path;
+    check.frame = m_frame + 30;
+    m_skeleton_checks.push_back(std::move(check));
+}
+
+void HotReload::check_skeletons() {
+    const auto& api = API::get();
+    const auto tdb = api->tdb();
+    const auto vm = api->get_vm_context();
+    static const auto get_scene = tdb->find_method("via.SceneManager", "get_CurrentScene");
+    static const auto find_components = tdb->find_method("via.Scene", "findComponents(System.Type)");
+    static const auto get_holder = tdb->find_method("via.motion.DummySkeleton", "get_SkeletonResourceHandle");
+    static const auto get_go = tdb->find_method("via.Component", "get_GameObject");
+    static const auto get_transform = tdb->find_method("via.GameObject", "get_Transform");
+    static const auto get_joint = tdb->find_method("via.Transform", "getJointByName");
+    static const auto get_pos = tdb->find_method("via.Joint", "get_LocalPosition");
+    for (auto it = m_skeleton_checks.begin(); it != m_skeleton_checks.end();) {
+        if (m_frame < it->frame) {
+            ++it;
+            continue;
+        }
+        const auto c = std::move(*it);
+        it = m_skeleton_checks.erase(it);
+        uint32_t users = 0, same = 0;
+        float seen[3]{};
+        auto scene = get_scene ? get_scene->call<API::ManagedObject*>(vm, api->get_native_singleton("via.SceneManager")) : nullptr;
+        auto arr = scene && find_components ? find_components->call<API::ManagedObject*>(vm, scene, api->typeof("via.motion.DummySkeleton")) : nullptr;
+        const auto count = arr ? array_count((API::ManagedObject*)arr) : 0;
+        const auto name = (void*)api->sdk()->functions->create_managed_string(c.bone.c_str());
+        for (uint32_t i = 0; i < count && get_holder && get_go && get_transform && get_joint && get_pos; ++i) {
+            const auto comp = *(uintptr_t*)((uintptr_t)arr + ARRAY_DATA + 8ull * i);
+            if (comp == 0 || std::find(c.res.begin(), c.res.end(), holder_resource(get_holder->invoke((API::ManagedObject*)comp, std::vector<void*>{}))) == c.res.end()) continue;
+            ++users;
+            const auto go = get_go->invoke((API::ManagedObject*)comp, std::vector<void*>{}).ptr;
+            const auto tr = go ? get_transform->invoke((API::ManagedObject*)go, std::vector<void*>{}).ptr : nullptr;
+            const auto joint = tr ? get_joint->invoke((API::ManagedObject*)tr, std::vector<void*>{name}).ptr : nullptr;
+            if (joint == nullptr) continue;
+            const auto r = get_pos->invoke((API::ManagedObject*)joint, std::vector<void*>{});
+            if (r.exception_thrown) continue;
+            memcpy(seen, r.bytes.data(), 12);
+            if (std::fabs(seen[0] - c.pos[0]) < 1e-4f && std::fabs(seen[1] - c.pos[1]) < 1e-4f && std::fabs(seen[2] - c.pos[2]) < 1e-4f) ++same;
+        }
+        char last[128]{};
+        if (users > same) snprintf(last, sizeof(last), ", last read (%.5f, %.5f, %.5f); an animated bone may take its position from the motion", seen[0], seen[1], seen[2]);
+        log("Skeleton check: %s bone %s, new local position (%.5f, %.5f, %.5f); characters using it: %u, joints matching the new value: %u%s", narrow(c.path).c_str(),
+            narrow(c.bone).c_str(), c.pos[0], c.pos[1], c.pos[2], users, same, last);
+        for (const auto r : c.res) api->sdk()->resource->release((REFrameworkResourceHandle)r);
+    }
+}
+} // namespace hr

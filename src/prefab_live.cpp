@@ -93,8 +93,9 @@ DeserializeFn find_deserialize() {
         const auto base = (uintptr_t)GetModuleHandleW(nullptr);
         const auto nt = (PIMAGE_NT_HEADERS)(base + ((PIMAGE_DOS_HEADER)base)->e_lfanew);
         auto section = IMAGE_FIRST_SECTION(nt);
-        // cmp dword ptr [rbx], 'RSZ\0'
-        const uint8_t pattern[] = {0x81, 0x3B, 0x52, 0x53, 0x5A, 0x00};
+        // cmp dword ptr [r14], 'RSZ\0' (RE4R: the RSZ main function 0x3A4EAA0 is the only code comparing the magic through r14; the MHWilds signature
+        // "cmp dword ptr [rbx]" matches the PrefabResource loader in RE4R instead)
+        const uint8_t pattern[] = {0x41, 0x81, 0x3E, 0x52, 0x53, 0x5A, 0x00};
         for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section) {
             if ((section->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
             const auto start = (uint8_t*)(base + section->VirtualAddress);
@@ -284,7 +285,7 @@ struct PrefabTree {
 
 // via.GameObject+0x28 is the name string. get_Name is not used: when the GameObject is not in a scene yet (+0x18 null,
 // e.g. a deserialized copy) it throws a VM null reference exception, and a direct call does not clear the exception state
-constexpr uintptr_t GAME_OBJECT_NAME = 0x28;
+constexpr uintptr_t GAME_OBJECT_NAME = 0x30; // RE4R 0x30 (REFramework ReClass_Internal_RE4 REGameObject::name); MHWilds 0x28. Checked by check_layout
 
 std::wstring game_object_name(uintptr_t go) {
     uintptr_t s = 0;
@@ -479,7 +480,7 @@ std::unordered_map<uintptr_t, ChildList> g_spawn_children{};
 // Offsets of a Transform's first child / next sibling (taken from the native implementations of via.Transform.get_Child/get_Next); 0 means children are not recorded
 uintptr_t g_transform_child{};
 uintptr_t g_transform_next{};
-constexpr uintptr_t GO_TRANSFORM = 0x18;   // GameObject -> first component (Transform)
+constexpr uintptr_t GO_TRANSFORM = 0x20;   // GameObject -> first component (Transform). RE4R 0x20 (REGameObject::transform); MHWilds 0x18
 constexpr uintptr_t COMPONENT_GO = 0x10;   // Component -> owning GameObject
 
 uintptr_t g_inst_target{};
@@ -707,7 +708,8 @@ std::vector<uintptr_t> find_instances(const PrefabTree& old_tree, const PrefabTr
 
 // ---- Diffing and applying ----
 
-// RSZ deserialization sequence (NativeArray<DeserializeSequence> at REType+0x68, 16 bytes per entry)
+// RSZ deserialization sequence (NativeArray<DeserializeSequence>, 16 bytes per entry; REType offset read from the engine's managed deserialize function:
+// RE4R 0x60, MHWilds 0x68)
 // Only fields in the sequence come from the file; other fields are uninitialized in deserialized copies and must never take part in comparisons
 struct SeqEntry {
     uint8_t code;
@@ -718,7 +720,6 @@ struct SeqEntry {
     API::TypeDefinition* type;
 };
 
-constexpr uintptr_t RETYPE_DESERIALIZERS = 0x68;
 constexpr uint8_t SEQ_CODE_OBJECT = 1;
 constexpr uint8_t SEQ_CODE_STRING = 20;
 
@@ -732,7 +733,8 @@ const std::vector<SeqEntry>* sequence_of(API::TypeDefinition* td) {
     const auto rt = (uintptr_t)td->get_type_info();
     if (rt == 0) return &out;
     uintptr_t data = 0, meta = 0;
-    if (!safe_read_ptr(rt + RETYPE_DESERIALIZERS, data) || !safe_read_ptr(rt + RETYPE_DESERIALIZERS + 8, meta)) return &out;
+    const auto seq = rsz_sequence_offset();
+    if (seq == 0 || !safe_read_ptr(rt + seq, data) || !safe_read_ptr(rt + seq + 8, meta)) return &out;
     const auto count = (int32_t)(uint32_t)meta;
     if (data == 0 || count <= 0 || count > 4096 || !vq_readable(data, 16ull * count)) return &out;
     for (int i = 0; i < count; ++i) {
@@ -3715,7 +3717,7 @@ uint32_t apply_gorefs(const PrefabTree& old_tree, const PrefabTree& new_tree, co
 // ---- New components: same as engine instantiation, first get a component object with complete data from RSZ deserialization, then attach it to the GameObject ----
 // via.GameObject.createComponent is not used: it calls the component's callbacks right after attaching, before the serialized data is written,
 // so components whose initialization depends on the data (e.g. app.Tamagusari's Parameter) fail to initialize but stay on the GameObject, and then crash in update.
-constexpr uintptr_t GO_FIRST_COMPONENT = 0x18; // GameObject -> first component (Transform)
+constexpr uintptr_t GO_FIRST_COMPONENT = 0x20; // GameObject -> first component (Transform). RE4R 0x20 (REGameObject::transform); MHWilds 0x18
 constexpr uintptr_t COMPONENT_NEXT = 0x18;     // Component -> next component of the same GameObject
 constexpr uintptr_t COMPONENT_OWNER = 0x10;    // Component -> owning GameObject
 
@@ -5203,7 +5205,7 @@ uintptr_t PrefabLive::gui_temp_create(uintptr_t resource, uintptr_t& go) {
     go = 0;
     const auto& api = API::get();
     if (resource == 0 || create == nullptr || create_comp == nullptr || set_asset == nullptr) return 0;
-    const auto str = (void*)api->sdk()->functions->create_managed_string(L"file_hotreload_gui_compare");
+    const auto str = (void*)api->sdk()->functions->create_managed_string(L"re4_hot_reload_gui_compare");
     go = invoke_ptr(create, 0, {str});
     if (go == 0) return 0;
     add_ref(go);
@@ -5236,13 +5238,13 @@ uintptr_t PrefabLive::gui_view(uintptr_t gui) {
     return invoke_ptr(get_view, gui, {});
 }
 
-// Whether this is a comparison GUI created by gui_temp_create (GameObject named file_hotreload_gui_compare)
+// Whether this is a comparison GUI created by gui_temp_create (GameObject named re4_hot_reload_gui_compare)
 bool PrefabLive::gui_is_temp(uintptr_t gui) {
     static const auto get_go = find_method_n("via.Component", "get_GameObject", 0);
     static const auto get_name = find_method_n("via.GameObject", "get_Name", 0);
     const auto go = gui != 0 && get_go != nullptr ? invoke_ptr(get_go, gui, {}) : 0;
     const auto name = go != 0 && get_name != nullptr ? invoke_ptr(get_name, go, {}) : 0;
-    return name != 0 && read_string(name) == L"file_hotreload_gui_compare";
+    return name != 0 && read_string(name) == L"re4_hot_reload_gui_compare";
 }
 
 uintptr_t PrefabLive::gui_find(uintptr_t view, const std::string& path) {
@@ -7047,7 +7049,7 @@ LayoutReport PrefabLive::check_layout() {
         if (count < 16) enough = false;
     }
     std::wstring ws{};
-    if (!read_managed_string((uintptr_t)api->create_managed_string(L"file_hotreload"), ws) || ws != L"file_hotreload") {
+    if (!read_managed_string((uintptr_t)api->create_managed_string(L"re4_hot_reload"), ws) || ws != L"re4_hot_reload") {
         mp.push_back("string +0x10/+0x14 contents unreadable");
     }
     uintptr_t tex = 0;
@@ -7080,7 +7082,7 @@ LayoutReport PrefabLive::check_layout() {
         std::string why{};
         uintptr_t v = 0;
         if (!safe_read_ptr(t + COMPONENT_OWNER, v) || v != go) why = "component +0x10 is not the owning GameObject";
-        if (why.empty() && (!safe_read_ptr(go + GO_FIRST_COMPONENT, v) || v != t)) why = "GameObject +0x18 is not the first component (Transform)";
+        if (why.empty() && (!safe_read_ptr(go + GO_FIRST_COMPONENT, v) || v != t)) why = "GameObject +0x20 is not the first component (Transform)";
         if (why.empty()) {
             uintptr_t c = t;
             int n = 0;
@@ -7095,7 +7097,7 @@ LayoutReport PrefabLive::check_layout() {
             uintptr_t sn = 0;
             const auto nm = get_name ? (uintptr_t)get_name->call<API::ManagedObject*>(vm, (API::ManagedObject*)go) : 0;
             if (!safe_read_ptr(go + GAME_OBJECT_NAME, sn) || !read_managed_string(sn, a) || !read_managed_string(nm, b) || a != b) {
-                why = "GameObject +0x28 name differs from get_Name";
+                why = "GameObject +0x30 name differs from get_Name";
             }
         }
         if (!why.empty()) {
@@ -7173,7 +7175,7 @@ LayoutReport PrefabLive::check_layout() {
     r.tdb_impl = tp.empty();
     r.lines.push_back(std::string{"Type library reference bitmaps: "} + (r.tdb_impl ? "passed (checked " + std::to_string(types_tested) + " types)" : "FAILED: " + join(tp)));
 
-    // (4) Type info structures: REType hash/parent type, REFieldList variable table (verified by rsz_layout); deserialization sequence of managed types (REType +0x68):
+    // (4) Type info structures: REType hash/parent type, REFieldList variable table (verified by rsz_layout); deserialization sequence of managed types (REType +0x60 on RE4R):
     // each entry's offset must be the offset of some instance field in the type database (counted from il2cpp_dump on 2026-11-08: all 248657 entries of 44824 types match)
     std::string ti{};
     const bool rsz_types = rsz_check_type_layout(ti);
@@ -7184,7 +7186,8 @@ LayoutReport PrefabLive::check_layout() {
         const auto rt = t != nullptr ? (uintptr_t)t->get_type_info() : 0;
         if (rt == 0 || !rsz_managed_type(rt)) continue;
         uintptr_t data = 0, meta = 0;
-        const bool readable = safe_read_ptr(rt + RETYPE_DESERIALIZERS, data) && safe_read_ptr(rt + RETYPE_DESERIALIZERS + 8, meta);
+        const auto seq = rsz_sequence_offset();
+        const bool readable = seq != 0 && safe_read_ptr(rt + seq, data) && safe_read_ptr(rt + seq + 8, meta);
         const auto count = (int32_t)(uint32_t)meta;
         if (readable && count == 0) continue;
         std::set<uint32_t> offsets{};
@@ -7215,7 +7218,7 @@ LayoutReport PrefabLive::check_layout() {
     if (seq_types < 50) {
         tip.push_back("only " + std::to_string(seq_types) + " managed types with deserialize sequences could be checked");
     } else if (seq_bad * 50 > seq_types) {
-        tip.push_back("REType +0x68 deserialize sequence mismatches field offsets " + std::to_string(seq_bad) + "/" + std::to_string(seq_types) + " (e.g. " + seq_first + ")");
+        tip.push_back("REType deserialize sequence mismatches field offsets " + std::to_string(seq_bad) + "/" + std::to_string(seq_types) + " (e.g. " + seq_first + ")");
     }
     r.type_info = tip.empty();
     g_type_info_layout_ok = r.type_info;

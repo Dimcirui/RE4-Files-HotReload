@@ -1,6 +1,6 @@
-// file_hotreload loader (REFramework plugin)
-// Only loads / hot-swaps the core logic file_hotreload_core.dll, so changes to the plugin's own logic need no game restart.
-// The core DLL lives in reframework/data/file_hotreload/core/; a shadow copy is loaded so the original can be overwritten at any time.
+// re4_hot_reload loader (REFramework plugin)
+// Only loads / hot-swaps the core logic re4_hot_reload_core.dll, so changes to the plugin's own logic need no game restart.
+// The core DLL lives in reframework/data/re4_hot_reload/core/; a shadow copy is loaded so the original can be overwritten at any time.
 #include <Windows.h>
 
 #include <filesystem>
@@ -80,7 +80,7 @@ void disable_texture_cache_option(HMODULE self) {
     std::wstring dir{exe};
     dir.resize(dir.find_last_of(L"\\/") + 1);
     const auto path = dir + L"re2_fw_config.txt";
-    const auto tmp = path + L".file_hotreload.tmp";
+    const auto tmp = path + L".re4_hot_reload.tmp";
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
     std::string text{};
@@ -128,7 +128,7 @@ void unload_core() {
 }
 
 void load_core() {
-    const auto src = g_core_dir / L"file_hotreload_core.dll";
+    const auto src = g_core_dir / L"re4_hot_reload_core.dll";
     FILETIME t{};
     if (!file_time(src, t)) return;
 
@@ -143,27 +143,27 @@ void load_core() {
     }
     const auto shadow = shadow_dir / (L"core_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(++g_generation) + L".dll");
     if (!CopyFileW(src.c_str(), shadow.c_str(), FALSE)) {
-        g_param->functions->log_error("[file_hotreload] Failed to copy core DLL: %lu", GetLastError());
+        g_param->functions->log_error("[re4_hot_reload] Failed to copy core DLL: %lu", GetLastError());
         return;
     }
 
     g_core = LoadLibraryW(shadow.c_str());
     if (g_core == nullptr) {
-        g_param->functions->log_error("[file_hotreload] Failed to load core DLL: %lu", GetLastError());
+        g_param->functions->log_error("[re4_hot_reload] Failed to load core DLL: %lu", GetLastError());
         return;
     }
     auto init = (CoreInitFn)GetProcAddress(g_core, "core_init");
     g_frame = (CoreFrameFn)GetProcAddress(g_core, "core_frame");
     g_shutdown = (CoreShutdownFn)GetProcAddress(g_core, "core_shutdown");
     if (init == nullptr || g_frame == nullptr || !init(g_param)) {
-        g_param->functions->log_error("[file_hotreload] Core DLL initialization failed");
+        g_param->functions->log_error("[re4_hot_reload] Core DLL initialization failed");
         g_frame = nullptr;
         unload_core();
         return;
     }
     g_entry = (CoreEntryFn)GetProcAddress(g_core, "core_entry"); // Older cores do not have this export
     g_loaded_time = t;
-    g_param->functions->log_info("[file_hotreload] Core loaded (#%u)", g_generation);
+    g_param->functions->log_info("[re4_hot_reload] Core loaded (#%u)", g_generation);
 }
 
 void log_silent(const char*, ...) {}
@@ -178,16 +178,6 @@ void on_update_behavior() {
     // Install the path-hash hook (REFramework's LooseFileLoader has finished hooking by now); on failure retry about once per second, at most 60 times
     static int hook_tries = 0;
     static bool hook_done = false;
-    // The DirectStorage compensation is installed at initialization; on failure it is also retried about once per second, at most 60 times
-    static int ds_tries = 0;
-    if (ds_tries < 60 && g_frame_count % 60 == 30) {
-        if (hr::dstorage_close_fix_install(g_param->functions->log_info, &log_silent)) {
-            ds_tries = 60;
-            g_ds_state = 1;
-        } else if (++ds_tries == 60) {
-            g_ds_state = hr::dstorage_close_fix_install(g_param->functions->log_info, g_param->functions->log_error) ? 1 : -1;
-        }
-    }
     if (!hook_done && hook_tries < 60 && g_frame_count % 60 == 0) {
         ++hook_tries;
         // Only report errors on the first and the last failure to avoid flooding the log
@@ -206,16 +196,16 @@ void on_update_behavior() {
             g_frame = &core_frame;
             g_entry = &core_entry;
             g_shutdown = &core_shutdown;
-            g_param->functions->log_info("[file_hotreload] Started (single-file build)");
+            g_param->functions->log_info("[re4_hot_reload] Started (single-file build)");
         } else {
-            g_param->functions->log_error("[file_hotreload] Core initialization failed");
+            g_param->functions->log_error("[re4_hot_reload] Core initialization failed");
         }
     }
 #else
     // Check about once per second whether the core DLL was updated
     if (g_frame_count++ % 60 == 0) {
         FILETIME t{};
-        if (file_time(g_core_dir / L"file_hotreload_core.dll", t) &&
+        if (file_time(g_core_dir / L"re4_hot_reload_core.dll", t) &&
             (g_core == nullptr || CompareFileTime(&t, &g_loaded_time) != 0)) {
             load_core();
         }
@@ -246,21 +236,21 @@ extern "C" __declspec(dllexport) bool reframework_plugin_initialize(const REFram
     g_param = param;
     hr::loader_hooks_set_log(param->functions->log_info, param->functions->log_error);
     if (g_cache_option == CacheOption::disabled) {
-        param->functions->log_info("[file_hotreload] Turned off DisableTextureCache of REFramework LooseTextureLoader (re2_fw_config.txt); takes effect from this launch");
+        param->functions->log_info("[re4_hot_reload] Turned off DisableTextureCache of REFramework LooseTextureLoader (re2_fw_config.txt); takes effect from this launch");
     } else if (g_cache_option == CacheOption::failed) {
-        param->functions->log_error("[file_hotreload] Failed to write re2_fw_config.txt while turning off DisableTextureCache");
+        param->functions->log_error("[re4_hot_reload] Failed to write re2_fw_config.txt while turning off DisableTextureCache");
     }
-    // Install as early as possible: loose textures are already loaded and closed during startup
-    hr::dstorage_close_fix_install(param->functions->log_info, param->functions->log_error);
+    // RE4R does not use DirectStorage, so the MHWilds DirectStorage close compensation does not apply (reported as installed so the core does not flag it)
+    g_ds_state = 1;
     wchar_t buf[MAX_PATH]{};
     GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    g_core_dir = std::filesystem::path(buf).parent_path() / L"reframework" / L"data" / L"file_hotreload" / L"core";
+    g_core_dir = std::filesystem::path(buf).parent_path() / L"reframework" / L"data" / L"re4_hot_reload" / L"core";
 #ifndef FILE_HOTRELOAD_MERGED
     std::error_code ec{};
     std::filesystem::create_directories(g_core_dir, ec);
 #endif
     param->functions->on_pre_application_entry("UpdateBehavior", on_update_behavior);
     for (const auto name : k_update_entries) param->functions->on_post_application_entry(name, on_post_entry);
-    param->functions->log_info("[file_hotreload] Loader ready");
+    param->functions->log_info("[re4_hot_reload] Loader ready");
     return true;
 }

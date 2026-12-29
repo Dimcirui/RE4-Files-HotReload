@@ -10,7 +10,7 @@
 
 namespace hr {
 
-// Messages go to the REFramework log (re2_framework_log.txt) with the [file_hotreload] prefix; the plugin keeps no log file of its own
+// Messages go to the REFramework log (re2_framework_log.txt) with the [re4_hot_reload] prefix; the plugin keeps no log file of its own
 void log(const char* fmt, ...) {
     char buf[4096];
     va_list args;
@@ -18,7 +18,7 @@ void log(const char* fmt, ...) {
     vsnprintf(buf, sizeof(buf), fmt, args);
     va_end(args);
 
-    reframework::API::get()->log_info("[file_hotreload] %s", buf);
+    reframework::API::get()->log_info("[re4_hot_reload] %s", buf);
 }
 
 void log_disabled(const char* fmt, ...) {
@@ -28,7 +28,7 @@ void log_disabled(const char* fmt, ...) {
     vsnprintf(buf, sizeof(buf), fmt, args);
     va_end(args);
 
-    reframework::API::get()->log_info("[file_hotreload] %s", buf);
+    reframework::API::get()->log_info("[re4_hot_reload] %s", buf);
     crash_trace_note("%s", buf);
 }
 

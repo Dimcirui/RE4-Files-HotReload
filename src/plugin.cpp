@@ -1,4 +1,4 @@
-// file_hotreload core entry (loaded by the loader loader.cpp; can be hot-swapped while the game runs)
+// re4_hot_reload core entry (loaded by the loader loader.cpp; can be hot-swapped while the game runs)
 // Watches the natives directory; after a file is saved, evicts the resource cache, reloads it and replaces references.
 #include <Windows.h>
 
@@ -17,7 +17,7 @@ extern "C" __declspec(dllexport) bool core_init(const REFrameworkPluginInitializ
     wchar_t exe[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring path = exe;
-    path = path.substr(0, path.find_last_of(L"\\/") + 1) + L"reframework\\data\\file_hotreload_crash.log";
+    path = path.substr(0, path.find_last_of(L"\\/") + 1) + L"reframework\\data\\re4_hot_reload_crash.log";
     hr::crash_trace_install(path.c_str(), self);
     return true;
 }

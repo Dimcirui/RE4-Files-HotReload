@@ -79,6 +79,8 @@ inline constexpr uintptr_t RSZ_FIELDLIST_VARIABLES = 0x20;
 
 // The REType's REFieldList (offset taken from engine code); 0 if none or not located
 uintptr_t rsz_field_list(uintptr_t retype);
+// REType offset of the managed deserialize sequence {16-byte entries, u32 count} (read from engine code); 0 if not located
+uintptr_t rsz_sequence_offset();
 // Whether the REType is a managed type (same flag bit the engine's RSZ main function dispatches on; managed classes without managed fields count too)
 bool rsz_managed_type(uintptr_t retype);
 // Verify at startup the hard-coded REType +0x08 hash (against the type database fqn), +0x40 parent type and REFieldList +0x20 variable table (against REFramework's

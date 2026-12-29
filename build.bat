@@ -1,6 +1,6 @@
 @echo off
-rem Build file_hotreload.dll with Visual Studio 2022 (MSVC C++ toolset, CMake and Ninja components).
-rem Output: build\file_hotreload.dll
+rem Build re4_hot_reload.dll with Visual Studio 2022 (MSVC C++ toolset, CMake and Ninja components).
+rem Output: build\re4_hot_reload.dll
 setlocal
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 if not exist "%VSWHERE%" (
@@ -19,5 +19,5 @@ cd /d "%~dp0"
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo %* || exit /b 1
 cmake --build build || exit /b 1
 echo.
-echo Built: %~dp0build\file_hotreload.dll
+echo Built: %~dp0build\re4_hot_reload.dll
 endlocal

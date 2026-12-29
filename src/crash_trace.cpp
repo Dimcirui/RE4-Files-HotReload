@@ -1,9 +1,9 @@
 // Crash trace: a vectored exception handler records access violations, guard page violations, stack overflows, etc. at the very start of exception dispatch,
-// writing them to reframework/data/file_hotreload_crash.log (each entry flushed immediately). The file is created only when the first such exception is
+// writing them to reframework/data/re4_hot_reload_crash.log (each entry flushed immediately). The file is created only when the first such exception is
 // recorded, so normal sessions leave no file behind.
 // When the process terminates with STATUS_BAD_STACK (0xC0000028) neither REFramework nor WER writes a dump; this is the only way to locate the faulting thread and code
 // The same file also receives "feature disabled" notes (crash_trace_note), so a session without problems still leaves nothing behind.
-// When the file is opened for the first time in a core load and is larger than MAX_FILE_SIZE, it is renamed to file_hotreload_crash.prev.log (replacing the old one) first
+// When the file is opened for the first time in a core load and is larger than MAX_FILE_SIZE, it is renamed to re4_hot_reload_crash.prev.log (replacing the old one) first
 #include "crash_trace.hpp"
 
 #include <Windows.h>
@@ -176,7 +176,7 @@ void crash_trace_install(const wchar_t* path, void* self_module) {
     add_module("exe", GetModuleHandleW(nullptr));
     add_module("ntdll", GetModuleHandleW(L"ntdll.dll"));
     add_module("reframework", GetModuleHandleW(L"dinput8.dll"));
-    add_module("loader", GetModuleHandleW(L"file_hotreload.dll"));
+    add_module("loader", GetModuleHandleW(L"re4_hot_reload.dll"));
     g_handler = AddVectoredExceptionHandler(1, on_exception);
 }
 

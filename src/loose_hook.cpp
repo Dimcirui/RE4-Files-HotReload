@@ -6,13 +6,17 @@
 #include <atomic>
 #include <cstring>
 #include <cwctype>
+#include <deque>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "loose_hook.hpp"
 
 namespace hr {
+
+constexpr bool RE4_NO_DIRECTSTORAGE = true;
 
 namespace {
 constexpr uint64_t LOOSE_FILE_MARK = 4294967296ull; // Same as REFramework LooseFileLoader
@@ -31,6 +35,11 @@ struct LooseStat {
     std::atomic<uint32_t> missing{0}; // File not visible on disk; returned the pak hash
 };
 std::unordered_map<uint64_t, std::unique_ptr<LooseStat>> g_forced{};
+// Paths where REFramework returned the loose marker but the file was not on disk, so the pak hash was returned instead (diagnostics; the core logs them on the main thread)
+SRWLOCK g_fallback_lock = SRWLOCK_INIT;
+std::deque<std::wstring> g_fallbacks{};
+std::atomic<uint32_t> g_fallback_total{0};
+constexpr uint32_t FALLBACK_KEEP = 200;
 
 LooseStat* find_stat(uint64_t h) {
     AcquireSRWLockShared(&g_lock);
@@ -75,6 +84,11 @@ uint64_t detour(const wchar_t* path) {
         // later resource load (observed three times on 2026-10-29). When the file is no longer on disk, use the engine's original result instead (read from the pak)
         if (g_orig != nullptr && GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
             if (stat != nullptr) stat->missing.fetch_add(1, std::memory_order_relaxed);
+            if (g_fallback_total.fetch_add(1, std::memory_order_relaxed) < FALLBACK_KEEP) {
+                AcquireSRWLockExclusive(&g_fallback_lock);
+                g_fallbacks.emplace_back(path);
+                ReleaseSRWLockExclusive(&g_fallback_lock);
+            }
             return g_orig(path);
         }
         if (stat != nullptr) stat->loose.fetch_add(1, std::memory_order_relaxed);
@@ -93,15 +107,15 @@ uint64_t detour(const wchar_t* path) {
 
 // ---- Locating ----
 
-// Instructions of sub_14B042C10 after its first 5 bytes (-1 is a wildcard: call / rip-relative offsets)
+// Instructions of the path hash function after its first 5 bytes (-1 is a wildcard: call / rip-relative offsets).
+// RE4R: re4.exe RVA 0x3B019A0 on the 2026-12-02 build (REFramework LooseFileLoader logs it as "path_to_hash candidate").
+// lea rbp,[rsp-0F40h]; mov eax,1040h; call __chkstk; sub rsp,rax; stack guard; mov [rbp+0F30h],rax; mov rbx,rcx
 const int k_pattern[] = {
-    0x57, 0x53, 0xB8, 0x40, 0x10, 0x00, 0x00, 0xE8, -1, -1, -1, -1, 0x48, 0x29, 0xC4, 0x48, 0x89, 0xCE, 0x48, 0x8B, 0x05, -1, -1, -1, -1,
-    0x48, 0x31, 0xE0, 0x48, 0x89, 0x84, 0x24, 0x38, 0x10, 0x00, 0x00, 0x48, 0x8D, 0xBC, 0x24, 0x30, 0x08, 0x00, 0x00, 0x41, 0xB8, 0x00,
-    0x08, 0x00, 0x00, 0x48, 0x89, 0xF9, 0x31, 0xD2, 0xE8, -1, -1, -1, -1, 0x48, 0x39, 0xF7, 0x74, 0x16, 0x48, 0x8D, 0x8C, 0x24, 0x30,
-    0x08, 0x00, 0x00, 0xBA, 0x00, 0x04, 0x00, 0x00, 0x49, 0x89, 0xF0, 0xFF, 0x15,
+    0x48, 0x8D, 0xAC, 0x24, 0xC0, 0xF0, 0xFF, 0xFF, 0xB8, 0x40, 0x10, 0x00, 0x00, 0xE8, -1,   -1,   -1,   -1,   0x48, 0x2B, 0xE0,
+    0x48, 0x8B, 0x05, -1,   -1,   -1,   -1,   0x48, 0x33, 0xC4, 0x48, 0x89, 0x85, 0x30, 0x0F, 0x00, 0x00, 0x48, 0x8B, 0xD9,
 };
 constexpr size_t PATTERN_SKIP = 5; // Offset of the signature from the function start
-const uint8_t k_original_head[5] = {0x41, 0x57, 0x41, 0x56, 0x56}; // push r15; push r14; push rsi
+const uint8_t k_original_head[5] = {0x40, 0x55, 0x53, 0x41, 0x56}; // push rbp; push rbx; push r14
 
 // Find a function by signature in the exe's executable sections (the signature starts skip bytes after the function start); returns the function start on a unique match
 uintptr_t find_pattern(const int* pattern, size_t n, size_t skip, int& matches) {
@@ -297,11 +311,11 @@ bool loose_hook_install(void (*log_info)(const char*, ...), void (*log_error)(co
     int matches = 0;
     const auto target = find_target(matches);
     if (target == 0) {
-        log_error("[file_hotreload] Engine path hash function not found (signature matched %d times); loose files added while the game runs take effect only after a restart", matches);
+        log_error("[re4_hot_reload] Engine path hash function not found (signature matched %d times); loose files added while the game runs take effect only after a restart", matches);
         return false;
     }
     if ((target & 7) != 0) {
-        log_error("[file_hotreload] Path hash function %llx is not 8-byte aligned, cannot hook atomically", (unsigned long long)target);
+        log_error("[re4_hot_reload] Path hash function %llx is not 8-byte aligned, cannot hook atomically", (unsigned long long)target);
         return false;
     }
 
@@ -309,7 +323,7 @@ bool loose_hook_install(void (*log_info)(const char*, ...), void (*log_error)(co
     const auto b = (const uint8_t*)&head;
     const bool chained = b[0] == 0xE9;
     if (!chained && memcmp(b, k_original_head, 5) != 0) {
-        log_error("[file_hotreload] Path hash function does not start with the expected instructions (%016llx), not hooking", (unsigned long long)head);
+        log_error("[re4_hot_reload] Path hash function does not start with the expected instructions (%016llx), not hooking", (unsigned long long)head);
         return false;
     }
 
@@ -323,7 +337,7 @@ bool loose_hook_install(void (*log_info)(const char*, ...), void (*log_error)(co
     uint8_t* body = nullptr;
     uint8_t* stub = place_stub(target, code, sizeof(code), &body);
     if (stub == nullptr) {
-        log_error("[file_hotreload] No usable trampoline location (neither code section padding nor nearby memory is available)");
+        log_error("[re4_hot_reload] No usable trampoline location (neither code section padding nor nearby memory is available)");
         return false;
     }
     const bool in_cave = g_pad_in_cave;
@@ -343,18 +357,18 @@ bool loose_hook_install(void (*log_info)(const char*, ...), void (*log_error)(co
     *(int32_t*)(pb + 1) = (int32_t)((intptr_t)stub - (intptr_t)(target + 5));
     DWORD old = 0;
     if (!VirtualProtect((void*)target, 8, PAGE_EXECUTE_READWRITE, &old)) {
-        log_error("[file_hotreload] Failed to change memory protection of the path hash function: %lu", GetLastError());
+        log_error("[re4_hot_reload] Failed to change memory protection of the path hash function: %lu", GetLastError());
         return false;
     }
     const auto prev = (uint64_t)InterlockedCompareExchange64((volatile LONG64*)target, (LONG64)patched, (LONG64)head);
     VirtualProtect((void*)target, 8, old, &old);
     FlushInstructionCache(GetCurrentProcess(), (void*)target, 8);
     if (prev != head) {
-        log_error("[file_hotreload] Path hash function was modified concurrently while hooking, giving up");
+        log_error("[re4_hot_reload] Path hash function was modified concurrently while hooking, giving up");
         return false;
     }
     g_installed = true;
-    log_info("[file_hotreload] Hooked path hash function %llx (%s, trampoline %llx in %s); loose files added while the game runs are read immediately", (unsigned long long)target,
+    log_info("[re4_hot_reload] Hooked path hash function %llx (%s, trampoline %llx in %s); loose files added while the game runs are read immediately", (unsigned long long)target,
              chained ? "chained after REFramework LooseFileLoader" : "no REFramework hook found, hooked standalone", (unsigned long long)stub,
              in_cave ? "code section padding" : "newly allocated memory");
     return true;
@@ -364,15 +378,14 @@ bool loose_hook_install(void (*log_info)(const char*, ...), void (*log_error)(co
 namespace {
 using CreateResourceFn = void* (*)(void* manager, void* type, const wchar_t* path);
 
-// Instructions of create_resource after its first 6 bytes (-1 is a wildcard): push r12/rsi/rdi/rbp/rbx; sub rsp,48h; stack guard; check that the path is non-empty and the '@' prefix
+// Instructions of create_resource after its first 5 bytes (-1 is a wildcard). RE4R: re4.exe RVA 0x39EF530 on the 2026-12-02 build.
+// sub rsp,40h; mov rdi,r8 (path); mov rbx,rdx (type); mov r13,rcx (manager); null / empty path checks
 const int k_create_pattern[] = {
-    0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x48, 0x48, 0x8B, 0x05, -1,   -1,   -1,   -1,   0x48, 0x31, 0xE0,
-    0x48, 0x89, 0x44, 0x24, 0x40, 0x4D, 0x85, 0xC0, 0x0F, 0x84, -1,   -1,   -1,   -1,   0x41, 0x0F, 0xB7, 0x28, 0x66, 0x85,
-    0xED, 0x0F, 0x84, -1,   -1,   -1,   -1,   0x49, 0x89, 0xD6, 0x48, 0x89, 0xCE, 0x31, 0xC0, 0x66, 0x83, 0xFD, 0x40, 0x0F,
-    0x94, 0xC0, 0x49, 0x8D, 0x3C, 0x40, 0x48, 0x89, 0xFA, 0xE8,
+    0x48, 0x83, 0xEC, 0x40, 0x49, 0x8B, 0xF8, 0x48, 0x8B, 0xDA, 0x4C, 0x8B, 0xE9, 0x4D, 0x85, 0xC0, 0x0F, 0x84, -1, -1, -1, -1,
+    0x41, 0x0F, 0xB7, 0x00, 0x66, 0x85, 0xC0, 0x0F, 0x84,
 };
-constexpr size_t CREATE_SKIP = 6;
-const uint8_t k_create_head[CREATE_SKIP] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55}; // push r15; push r14; push r13
+constexpr size_t CREATE_SKIP = 5;
+const uint8_t k_create_head[CREATE_SKIP] = {0x40, 0x53, 0x57, 0x41, 0x55}; // push rbx; push rdi; push r13
 
 CreateResourceFn g_create_prev{};
 std::atomic<bool> g_create_installed{false};
@@ -397,14 +410,14 @@ bool install_create_hook(void (*log_info)(const char*, ...), void (*log_error)(c
     int matches = 0;
     const auto target = find_pattern(k_create_pattern, sizeof(k_create_pattern) / sizeof(k_create_pattern[0]), CREATE_SKIP, matches);
     if (target == 0 || (target & 7) != 0) {
-        log_error("[file_hotreload] create_resource not found (signature matched %d times, address %llx)", matches, (unsigned long long)target);
+        log_error("[re4_hot_reload] create_resource not found (signature matched %d times, address %llx)", matches, (unsigned long long)target);
         return false;
     }
     const auto head = *(volatile uint64_t*)target;
     const auto b = (const uint8_t*)&head;
     const bool chained = b[0] == 0xE9;
     if (!chained && memcmp(b, k_create_head, CREATE_SKIP) != 0) {
-        log_error("[file_hotreload] create_resource does not start with the expected instructions (%016llx), not hooking", (unsigned long long)head);
+        log_error("[re4_hot_reload] create_resource does not start with the expected instructions (%016llx), not hooking", (unsigned long long)head);
         return false;
     }
     uint8_t code[STUB_SIZE];
@@ -415,7 +428,7 @@ bool install_create_hook(void (*log_info)(const char*, ...), void (*log_error)(c
     uint8_t* body = nullptr;
     uint8_t* stub = place_stub(target, code, sizeof(code), &body);
     if (stub == nullptr) {
-        log_error("[file_hotreload] No usable trampoline location for the create_resource hook");
+        log_error("[re4_hot_reload] No usable trampoline location for the create_resource hook");
         return false;
     }
     const bool in_cave = g_pad_in_cave;
@@ -424,25 +437,25 @@ bool install_create_hook(void (*log_info)(const char*, ...), void (*log_error)(c
     } else {
         g_create_prev = (CreateResourceFn)(body + STUB_TRAMP);
     }
-    // Atomically replace the first 8 bytes: E9 rel32(trampoline) + original bytes 5..7 (instructions after the return point target+6 stay unchanged)
+    // Atomically replace the first 8 bytes: E9 rel32(trampoline) + original bytes 5..7 (instructions after the return point target+5 stay unchanged)
     uint64_t patched = head;
     auto pb = (uint8_t*)&patched;
     pb[0] = 0xE9;
     *(int32_t*)(pb + 1) = (int32_t)((intptr_t)stub - (intptr_t)(target + 5));
     DWORD old = 0;
     if (!VirtualProtect((void*)target, 8, PAGE_EXECUTE_READWRITE, &old)) {
-        log_error("[file_hotreload] Failed to change memory protection of create_resource: %lu", GetLastError());
+        log_error("[re4_hot_reload] Failed to change memory protection of create_resource: %lu", GetLastError());
         return false;
     }
     const auto prev = (uint64_t)InterlockedCompareExchange64((volatile LONG64*)target, (LONG64)patched, (LONG64)head);
     VirtualProtect((void*)target, 8, old, &old);
     FlushInstructionCache(GetCurrentProcess(), (void*)target, 8);
     if (prev != head) {
-        log_error("[file_hotreload] create_resource was modified concurrently while hooking, giving up");
+        log_error("[re4_hot_reload] create_resource was modified concurrently while hooking, giving up");
         return false;
     }
     g_create_installed = true;
-    log_info("[file_hotreload] Hooked create_resource %llx (%s, trampoline %llx in %s)", (unsigned long long)target,
+    log_info("[re4_hot_reload] Hooked create_resource %llx (%s, trampoline %llx in %s)", (unsigned long long)target,
              chained ? "chained before the REFramework hook" : "hooked standalone", (unsigned long long)stub, in_cave ? "code section padding" : "newly allocated memory");
     return true;
 }
@@ -549,16 +562,20 @@ bool patch_jmp(uintptr_t at, const uint8_t* expect, size_t patch_len, uint8_t* s
 }
 
 bool dstorage_close_fix_install(void (*log_info)(const char*, ...), void (*log_error)(const char*, ...)) {
+    // RE4R does not use DirectStorage (re4.exe imports no dstorage.dll and has no ".sub_000.pak" string): nothing to compensate
+    (void)log_info;
+    (void)log_error;
+    if (RE4_NO_DIRECTSTORAGE) return false;
     if (g_ds_installed.load()) return true;
     int matches = 0;
     const auto target = find_pattern(k_ds_close_pattern, sizeof(k_ds_close_pattern) / sizeof(k_ds_close_pattern[0]), 0, matches);
     if (target == 0) {
-        log_error("[file_hotreload] DirectStorage file close function not found (signature matched %d times); reference counts are not compensated when loose textures are closed", matches);
+        log_error("[re4_hot_reload] DirectStorage file close function not found (signature matched %d times); reference counts are not compensated when loose textures are closed", matches);
         return false;
     }
     const auto found = target + DS_FOUND_OFFSET;
     if (memcmp((const void*)target, k_ds_entry_head, 8) != 0 || memcmp((const void*)found, k_ds_found_head, 8) != 0) {
-        log_error("[file_hotreload] DirectStorage file close function has already been modified, not compensating");
+        log_error("[re4_hot_reload] DirectStorage file close function has already been modified, not compensating");
         return false;
     }
     // Trampolines (position-independent code, generated locally first): entry (original push rsi; sub rsp,20h, 5 bytes, jump back to +5); node-found site (original two movs, 7 bytes, jump back to +7)
@@ -571,21 +588,21 @@ bool dstorage_close_fix_install(void (*log_info)(const char*, ...), void (*log_e
     uint8_t* entry_stub = place_stub(target, entry_code, entry_len);
     uint8_t* found_stub = entry_stub ? place_stub(found, found_code, found_len) : nullptr;
     if (entry_stub == nullptr || found_stub == nullptr) {
-        log_error("[file_hotreload] No usable trampoline location for the DirectStorage compensation");
+        log_error("[re4_hot_reload] No usable trampoline location for the DirectStorage compensation");
         return false;
     }
     const auto stub = entry_stub;
     // Hook the node-found site first, then the entry: while the entry is not hooked t_ds_loose_key is 0 and the node-found site does nothing
     if (!patch_jmp(found, k_ds_found_head, 7, found_stub)) {
-        log_error("[file_hotreload] Failed to patch the DirectStorage file close function (at the node-found site)");
+        log_error("[re4_hot_reload] Failed to patch the DirectStorage file close function (at the node-found site)");
         return false;
     }
     if (!patch_jmp(target, k_ds_entry_head, 5, entry_stub)) {
-        log_error("[file_hotreload] Failed to patch the DirectStorage file close function (entry); the hook at the node-found site stays a no-op");
+        log_error("[re4_hot_reload] Failed to patch the DirectStorage file close function (entry); the hook at the node-found site stays a no-op");
         return false;
     }
     g_ds_installed = true;
-    log_info("[file_hotreload] Hooked DirectStorage file close function %llx: one reference is compensated when a loose texture is closed (trampolines %llx, %llx)", (unsigned long long)target,
+    log_info("[re4_hot_reload] Hooked DirectStorage file close function %llx: one reference is compensated when a loose texture is closed (trampolines %llx, %llx)", (unsigned long long)target,
              (unsigned long long)stub, (unsigned long long)found_stub);
     return true;
 }
@@ -627,4 +644,20 @@ extern "C" __declspec(dllexport) bool loader_loose_stats(const wchar_t* natives_
     if (forced) *forced = s->forced.load();
     if (missing) *missing = s->missing.load();
     return true;
+}
+
+// Take one recorded pak fallback path (see g_fallbacks); returns false when there is none. Called on the main thread by the core
+extern "C" __declspec(dllexport) bool loader_take_fallback(wchar_t* buf, uint32_t cap) {
+    if (buf == nullptr || cap == 0) return false;
+    AcquireSRWLockExclusive(&hr::g_fallback_lock);
+    const bool any = !hr::g_fallbacks.empty();
+    if (any) {
+        const auto& p = hr::g_fallbacks.front();
+        const size_t n = std::min<size_t>(p.size(), cap - 1);
+        memcpy(buf, p.data(), n * sizeof(wchar_t));
+        buf[n] = 0;
+        hr::g_fallbacks.pop_front();
+    }
+    ReleaseSRWLockExclusive(&hr::g_fallback_lock);
+    return any;
 }

@@ -275,6 +275,19 @@ private:
     // .user: write the fields changed in the new file into the root object the game is using (old resource +0x88, held directly by game code).
     // Returns true if every write succeeded (the caller keeps the old resource in the cache, so everything keeps sharing this one object)
     bool update_userdata(const Job& j);
+    // .skeleton (RE4R): when every old bone is still in the new file under the same parent, write the new rotation/position/scale into the bone table of the skeleton in use
+    // (DummySkeleton keeps the old resource; its joints take their rest pose from that table). Added bones take effect after the character is rebuilt (reload a save)
+    void update_skeleton(const Job& j);
+    // A few frames after update_skeleton: read one changed bone from the joints of the characters using the skeleton and log whether the new value took effect
+    struct SkeletonCheck {
+        std::vector<uintptr_t> res{}; // Skeletons written (held until the check)
+        std::wstring path{};
+        std::wstring bone{};
+        float pos[3]{};
+        uint64_t frame{};
+    };
+    std::vector<SkeletonCheck> m_skeleton_checks{};
+    void check_skeletons();
     // Contents of .user files in natives read in the background at startup (natives-relative path, content), merged into m_file_snapshot on the main thread once read
     std::future<std::vector<std::pair<std::wstring, std::vector<uint8_t>>>> m_user_snapshot_future{};
     void merge_user_snapshot();
