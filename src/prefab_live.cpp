@@ -692,6 +692,19 @@ std::vector<uintptr_t> find_instances(const PrefabTree& old_tree, const PrefabTr
     by_track = 0;
     g_stage_detail = "by name";
     auto roots = scene_objects_named_any({old_tree.gos[0].name, new_tree.gos[0].name});
+    // RE4R root objects have generic names ("body", "hair") shared by unrelated characters: drop those recorded as spawned from another pfb or built from other components
+    const auto named = roots.size();
+    std::erase_if(roots, [&](uintptr_t go) {
+        {
+            std::lock_guard lock{g_track_mutex};
+            const auto it = g_spawned.find(go);
+            if (it != g_spawned.end() && it->second != old_res && it->second != new_res) return true;
+        }
+        return !matches_structure(go, old_tree, false);
+    });
+    if (roots.size() != named) {
+        log("  pfb live parameters: %zu of %zu objects named %s belong to this pfb", roots.size(), named, narrow(old_tree.gos[0].name).c_str());
+    }
     g_stage_detail = "by spawn record";
     for (const auto go : tracked_instances(old_res, new_res, old_tree)) {
         if (std::find(roots.begin(), roots.end(), go) != roots.end()) continue;
@@ -2035,17 +2048,27 @@ private:
 // Sources of readable/writable parameters:
 // - Reflected variables: REFieldList+0x20 -> {pad, VariableDescriptor**, num}. Descriptor (72 bytes) +0x00 name, +0x0C bit2 read-only / bit1, bit4 indexed,
 //   +0x10 getter fn(descriptor, object, out[, index]), +0x18 bit0-4 type kind / bit7-9 passing mode (0 value, 1 object reference, 2 pointer into internal storage) /
-//   bit10- size, +0x20 type name, +0x3C setter offset relative to the getter (0 means no setter). setter fn(descriptor, object, pointer to value[, index])
+//   bit10- size, +0x20 type name, +0x38 (MHWilds +0x3C) setter offset relative to the getter (0 means no setter). setter fn(descriptor, object, pointer to value[, index])
 //   Indexed variables (per-item switches such as PartsEnable, MaterialsEnable): +0x40 is the offset of the element count getter fn(descriptor, object, out) relative to the getter
 // - TDB methods: get_X/set_X or getX/setX, called through REFramework invoke (fills in what reflected variables lack)
 using ReflAccessor = void (*)(uintptr_t, uintptr_t, void*);
 using ReflIndexed = void (*)(uintptr_t, uintptr_t, void*, uint64_t);
 constexpr uintptr_t FIELDLIST_VARIABLES = RSZ_FIELDLIST_VARIABLES; // Shared with rsz_layout and verified at startup
+constexpr uintptr_t REFL_SETTER = 0x38;
 constexpr uint32_t REFL_KIND_STRUCT = 17;
 constexpr uint32_t REFL_PASS_OBJECT = 1;
 constexpr uint32_t REFL_PASS_POINTER = 2;
 constexpr uint32_t MAX_PROP_SIZE = 128;
 constexpr uint32_t MAX_PROP_ELEMENTS = 1024;
+
+// Address of the function at a relative offset stored in a descriptor; 0 when the result is not executable code
+uintptr_t refl_function(uintptr_t getter, int32_t offset) {
+    if (getter == 0 || offset == 0) return 0;
+    const auto fn = getter + (intptr_t)offset;
+    MEMORY_BASIC_INFORMATION mi{};
+    if (VirtualQuery((const void*)fn, &mi, sizeof(mi)) == 0 || mi.State != MEM_COMMIT) return 0;
+    return (mi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0 ? fn : 0;
+}
 
 struct NativeProp {
     std::string name;
@@ -2087,19 +2110,20 @@ void add_reflection_props(API::TypeDefinition* td, std::vector<NativeProp>& out,
             uintptr_t d = 0, name = 0, head = 0, getter = 0, info = 0, tname = 0, tail = 0, ext = 0;
             if (!safe_read_ptr(data + 8ull * i, d) || d == 0 || !safe_read_ptr(d, name) || !safe_read_ptr(d + 0x08, head) ||
                 !safe_read_ptr(d + 0x10, getter) || !safe_read_ptr(d + 0x18, info) || !safe_read_ptr(d + 0x20, tname) ||
-                !safe_read_ptr(d + 0x38, tail) || !safe_read_ptr(d + 0x40, ext)) {
+                !safe_read_ptr(d + REFL_SETTER, tail) || !safe_read_ptr(d + 0x40, ext)) {
                 continue;
             }
             // +0x0C bit2 read-only, bit1 indexed
             const auto head_flags = (uint32_t)(head >> 32);
             const auto indexed = (head_flags & 2) != 0;
             const auto count_off = (int32_t)(uint32_t)ext;
-            if (indexed && count_off == 0) continue;
+            const auto counter = indexed ? refl_function(getter, count_off) : 0;
+            if (indexed && counter == 0) continue;
             const auto readonly = (head_flags & 4) != 0;
-            const auto set_off = (int32_t)(tail >> 32);
+            const auto setter = refl_function(getter, (int32_t)(uint32_t)tail);
             const auto f = (uint32_t)info;
             const auto kind = f & 0x1F, pass = (f >> 7) & 7, size = (f >> 10) & 0xFFFFF;
-            if (readonly || getter == 0 || set_off == 0 || size == 0 || size > MAX_PROP_SIZE || pass == REFL_PASS_OBJECT) continue;
+            if (readonly || getter == 0 || setter == 0 || size == 0 || size > MAX_PROP_SIZE || pass == REFL_PASS_OBJECT) continue;
             if (kind == REFL_KIND_STRUCT) {
                 // Only value-type structs without references are taken
                 const auto vt = API::get()->tdb()->find_type(read_cstr(tname));
@@ -2113,10 +2137,10 @@ void add_reflection_props(API::TypeDefinition* td, std::vector<NativeProp>& out,
             np.name = prop;
             np.desc = d;
             np.rget = (ReflAccessor)getter;
-            np.rset = (ReflAccessor)(getter + (intptr_t)set_off);
+            np.rset = (ReflAccessor)setter;
             np.by_pointer = pass == REFL_PASS_POINTER;
             np.indexed = indexed;
-            if (indexed) np.rcount = (ReflAccessor)(getter + (intptr_t)count_off);
+            if (indexed) np.rcount = (ReflAccessor)counter;
             np.size = size;
             np.type_name = read_cstr(tname);
             if (kind == REFL_KIND_STRUCT) np.mask = significant_mask(API::get()->tdb()->find_type(read_cstr(tname)), size);
@@ -2804,14 +2828,13 @@ bool read_objs(const ObjProp& op, uintptr_t obj, std::vector<uintptr_t>& out) {
     return true;
 }
 
-// Write an object reference variable (only used for shared objects such as userdata): the reflected setter (+0x3C, when not read-only), otherwise the TDB set_<name>(reference); read back to verify after writing
+// Write an object reference variable (only used for shared objects such as userdata): the reflected setter (REFL_SETTER, when not read-only), otherwise the TDB set_<name>(reference); read back to verify after writing
 bool set_object_ref(const ObjProp& op, uintptr_t obj, size_t index, uintptr_t value) {
     uintptr_t head = 0, tail = 0;
     const auto flags = safe_read_ptr(op.desc + 0x08, head) ? (uint32_t)(head >> 32) : 4u;
-    const auto set_off = safe_read_ptr(op.desc + 0x38, tail) ? (int32_t)(tail >> 32) : 0;
+    const auto setter = (ReflAccessor)(safe_read_ptr(op.desc + REFL_SETTER, tail) ? refl_function((uintptr_t)op.rget, (int32_t)(uint32_t)tail) : 0);
     bool called = false;
-    if ((flags & 4) == 0 && set_off != 0) {
-        const auto setter = (ReflAccessor)((uintptr_t)op.rget + (intptr_t)set_off);
+    if ((flags & 4) == 0 && setter != nullptr) {
         auto v = value;
         called = op.indexed ? safe_reflect_at((ReflIndexed)setter, op.desc, obj, &v, index) : safe_reflect(setter, op.desc, obj, &v);
     } else if (!op.indexed) {
