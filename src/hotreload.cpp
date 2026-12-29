@@ -31,7 +31,7 @@ namespace hr {
 namespace {
 using API = reframework::API;
 
-// RE4R port phase. Phase 1: the types in k_cached_live_types_phase1, plus efx and uvs. The MHWilds handlers for pfb, gui, rcol and the rest
+// RE4R port phase. Phase 1: the types in k_cached_live_types_phase1, plus efx, uvs and pfb. The MHWilds handlers for gui, rcol and the rest
 // stay in the code but are not registered: their hard-coded offsets and engine signatures are MHWilds ones and have not been redone for RE4R yet
 constexpr int k_port_phase = 1;
 // Phase 2, first step: .user field write-back (RSZ engine functions and type structures redone for RE4R) on top of phase 1; pfb and the other MHWilds handlers stay off
@@ -121,7 +121,8 @@ void warm_property_index();
 const TypeHandler* handler_for_ext(const std::wstring& ext) {
     for (const auto& h : k_handlers) {
         // efx / uvs only use reflected methods, the managed holder layout and the cache table, all of which match on RE4R
-        if (k_port_phase < 2 && ext != L"efx" && ext != L"uvs") continue;
+        // pfb: offsets and engine functions redone for RE4R in prefab_live.cpp
+        if (k_port_phase < 2 && ext != L"efx" && ext != L"uvs" && ext != L"pfb") continue;
         if (ext == h.ext) return &h;
     }
     return cache_handler_for_ext(ext);
@@ -240,11 +241,11 @@ bool HotReload::initialize() {
     log("Started, watching %s", narrow(m_natives_dir.wstring()).c_str());
     if (k_port_phase < 2) {
         m_ref_index.start(m_natives_dir, {L".efx.", L".uvs."});
-        // Phase 1: the pfb / user / gui machinery (spawn tracking hook, RSZ engine functions, structure checks of PrefabLive) uses MHWilds signatures; none of it is started
+        PrefabLive::install_tracking();
         if (const auto types = ResourceCache::resource_types(); types.empty()) {
             log("Could not read the engine resource type table; no file type is hot reloaded");
         } else {
-            log("Engine resource type table: %zu entries. mesh/mdf2/tex/chain/mmtr/jcns/gpuc/motbank/motlist/rtex/sfur: cache updated and scene components refreshed; efx/uvs: references replaced and playing effects restarted;%s other types are not handled yet",
+            log("Engine resource type table: %zu entries. mesh/mdf2/tex/chain/mmtr/jcns/gpuc/motbank/motlist/rtex/sfur: cache updated and scene components refreshed; efx/uvs: references replaced and playing effects restarted; pfb: live writes to instances after the layout check;%s other types are not handled yet",
                 types.size(), k_port_user ? " user: fields written to the loaded object after the layout check;" : "");
         }
         if (!k_port_user) {
@@ -2962,7 +2963,8 @@ void HotReload::update_motlist_versions(const Job& j) {
 // One walk of the cache per batch (all cache-only jobs finished in the same frame are passed together); the walk compares vtables only (no path reads):
 // walking with a path filter cost about 13 ms per call (measured 2026-11-15), which added up to a long frame when a whole mod set was saved
 void HotReload::cascade_prefabs(const std::vector<const Job*>& jobs) {
-    constexpr uintptr_t PREFAB_DEPS = 0x68, PREFAB_DEPS_COUNT = 0x70, PREFAB_USERDATA = 0x80, PREFAB_USERDATA_COUNT = 0x88;
+    if (k_port_phase < 2) return; // Not enabled in RE4R: every mesh/mdf2/tex save would reload the prefabs using it
+    constexpr uintptr_t PREFAB_DEPS = 0x60, PREFAB_DEPS_COUNT = 0x68, PREFAB_USERDATA = 0x78, PREFAB_USERDATA_COUNT = 0x80;
     static const auto pfb = handler_for_ext(L"pfb");
     if (pfb == nullptr) return;
     // Old resource (or old .user root object) -> path of the job that replaced it

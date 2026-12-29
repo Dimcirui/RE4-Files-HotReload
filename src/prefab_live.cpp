@@ -33,8 +33,8 @@ namespace hr {
 namespace {
 using API = reframework::API;
 
-constexpr uintptr_t PREFAB_RES_DATA = 0x58;
-constexpr uintptr_t PREFAB_RES_SIZE = 0x60;
+constexpr uintptr_t PREFAB_RES_DATA = 0x50; // RE4R; MHWilds 0x58, the whole content block is 8 bytes later there
+constexpr uintptr_t PREFAB_RES_SIZE = 0x58;
 constexpr uintptr_t PFB_GO_COUNT = 0x04;
 constexpr uintptr_t PFB_GOREF_COUNT = 0x0C;
 constexpr uintptr_t PFB_GOREF_TABLE = 0x18; // Relocated to an address at load time
@@ -465,9 +465,12 @@ uintptr_t parent_go_of(uintptr_t go) {
 // Engine GameObjects do not record their source prefab (+0x20 is the Folder); the game spawns weapons, attack objects etc. without going through the managed via.Prefab.instantiate,
 // but every instantiation ends up calling fn(PrefabResource, GameObject** out, Folder, ...).
 // Located via: native implementation of via.Prefab.instantiate(via.vec3) -> its first call (sub_14A4A5790) -> the call target inside it starting with the prologue below.
-// The prologue is 8 pushes + sub rsp,imm32, 19 bytes in total with no RIP-relative addressing, moved verbatim into the trampoline.
-constexpr uint8_t INSTANTIATE_PROLOGUE[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC};
-constexpr size_t PATCH_LEN = 19;
+// RE4R (0x39EEF10): fn(PrefabResource, GameObject** out, Scene, Folder), found as the caller of the RSZ main function that starts with the prologue below.
+// The prologue is mov [rsp+18h],r8; mov [rsp+10h],rdx; mov [rsp+8],rcx, 15 bytes in total with no RIP-relative addressing, moved verbatim into the trampoline;
+// the pushes after it are only compared.
+constexpr uint8_t INSTANTIATE_PROLOGUE[] = {0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4C, 0x24, 0x08,
+                                            0x55, 0x57, 0x41, 0x55, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24};
+constexpr size_t PATCH_LEN = 15;
 
 using InstantiateFn = uintptr_t (*)(uintptr_t, uintptr_t*, uintptr_t, uintptr_t);
 
@@ -574,19 +577,29 @@ uintptr_t first_call_target(uintptr_t fn, size_t range, const uint8_t* want = nu
 }
 
 uintptr_t locate_instantiate() {
-    const auto td = API::get()->tdb()->find_type("via.Prefab");
-    if (td == nullptr) return 0;
-    for (const auto m : td->get_methods()) {
-        if (m == nullptr || std::string_view{m->get_name()} != "instantiate" || m->get_num_params() != 1) continue;
-        const auto impl = (uintptr_t)m->get_function_raw();
-        const auto mid = impl ? first_call_target(impl, 0x100) : 0;
-        return mid ? first_call_target(mid, 0x200, INSTANTIATE_PROLOGUE, sizeof(INSTANTIATE_PROLOGUE)) : 0;
+    const auto main = rsz_engine_deserializer();
+    if (main == 0) return 0;
+    const auto base = (uintptr_t)GetModuleHandleW(nullptr);
+    const auto nt = (PIMAGE_NT_HEADERS)(base + ((PIMAGE_DOS_HEADER)base)->e_lfanew);
+    auto section = IMAGE_FIRST_SECTION(nt);
+    uintptr_t found = 0;
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section) {
+        if ((section->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+        const auto start = base + section->VirtualAddress;
+        const auto end = start + section->Misc.VirtualSize - 5;
+        for (auto p = start; p < end; ++p) {
+            if (*(const uint8_t*)p != 0xE8 || p + 5 + *(const int32_t*)(p + 1) != main) continue;
+            const auto f = function_start(p);
+            if (f == 0 || f == found || memcmp((const void*)f, INSTANTIATE_PROLOGUE, sizeof(INSTANTIATE_PROLOGUE)) != 0) continue;
+            if (found != 0) return 0; // Not unique
+            found = f;
+        }
     }
-    return 0;
+    return found;
 }
 
 // The engine function that attaches deserialized components to a GameObject during instantiation, sub_1401C1B40(GameObject, Scene, Component**, count):
-// the next call right after the RSZ main function call in the instantiate function. It resets the component chain to the given list: components not in the list are removed,
+// RE4R (0x39F7FE0): the first call on the success branch (test al,al; jne) after the RSZ main function call in the instantiate function. It resets the component chain to the given list: components not in the list are removed,
 // new components are registered with the scene (sub_14A48EA20, sets the owning GameObject) and get a reference, and finally virtual function +0x40 is called on the new components
 using SetComponentsFn = void (*)(uintptr_t, uintptr_t, uintptr_t*, uint64_t);
 
@@ -596,10 +609,16 @@ SetComponentsFn locate_set_components() {
         const auto inst = g_inst_target != 0 ? g_inst_target : locate_instantiate();
         const auto main = rsz_engine_deserializer();
         if (inst == 0 || main == 0) return nullptr;
-        for (size_t i = PATCH_LEN; i + 5 <= 0x200; ++i) {
+        for (size_t i = PATCH_LEN; i + 5 <= 0x400; ++i) {
             const auto q = (const uint8_t*)inst + i;
             if (q[0] != 0xE8 || (uintptr_t)(q + 5) + *(const int32_t*)(q + 1) != main) continue;
-            return (SetComponentsFn)first_call_target((uintptr_t)(q + 5), 0x80);
+            if (q[5] != 0x84 || q[6] != 0xC0 || q[7] != 0x75) return nullptr;
+            const auto ok = (uintptr_t)(q + 9) + (int8_t)q[8];
+            for (uintptr_t p = ok; p < ok + 0x80; ++p) {
+                const auto t = first_call_target(p, 5);
+                if (t != 0 && function_start(t) == t) return (SetComponentsFn)t;
+            }
+            return nullptr;
         }
         return nullptr;
     }();
@@ -3248,12 +3267,14 @@ uintptr_t rsz_engine_deserializer() {
 }
 
 // Content of a PrefabResource (IDA: written by the loader sub_14A4A5D90, freed by the destructor sub_14024DF10; it contains no pointer back to the resource object):
-// +0x58 data +0x60 size, +0x68 dependent resource array {pointer, count/capacity, ready progress}, +0x80 userdata array {same}
-constexpr uintptr_t PREFAB_CONTENT_BEGIN = 0x58;
-constexpr uintptr_t PREFAB_CONTENT_END = 0x98;
+// +0x50 data +0x58 size, +0x60 dependent resource array {pointer, count/capacity, ready progress}, +0x78 userdata array {same} (RE4R loader 0x39F4B60; MHWilds 8 bytes later)
+constexpr uintptr_t PREFAB_CONTENT_BEGIN = 0x50;
+constexpr uintptr_t PREFAB_CONTENT_END = 0x90;
+constexpr uintptr_t PREFAB_DEPS = 0x60;
+bool g_prefab_layout_ok = false; // Set by check_layout
 
 bool PrefabLive::swap_content(uintptr_t a, uintptr_t b) {
-    if (a == 0 || b == 0 || a == b || *(const uintptr_t*)a != *(const uintptr_t*)b) return false; // Same type (vtable)
+    if (!g_prefab_layout_ok || a == 0 || b == 0 || a == b || *(const uintptr_t*)a != *(const uintptr_t*)b) return false; // Same type (vtable)
     for (auto off = PREFAB_CONTENT_BEGIN; off < PREFAB_CONTENT_END; off += 8) {
         auto& x = *(volatile uint64_t*)(a + off);
         auto& y = *(volatile uint64_t*)(b + off);
@@ -6552,6 +6573,9 @@ constexpr uintptr_t MOTION_SECONDARY_LIST = 0x188;
 constexpr uintptr_t MOTION_SECONDARY_ENTRY = 0x28;
 
 bool motion_list_entry(uintptr_t motion, uintptr_t slot) {
+    // The offset is the MHWilds one and has not been located in RE4R
+    constexpr bool known = false;
+    if (!known) return false;
     uintptr_t data = 0, meta = 0;
     if (!vq_readable(motion + MOTION_SECONDARY_LIST, 16) || !safe_read_ptr(motion + MOTION_SECONDARY_LIST, data) ||
         !safe_read_ptr(motion + MOTION_SECONDARY_LIST + 8, meta) || data == 0 || slot < data) {
@@ -6941,19 +6965,35 @@ struct ComponentFlags {
     std::string error;
 };
 
-// get_Started: cmp byte ptr [rdx+X],0; sete al; get_Enabled: mov al,[rdx+X]; ret (rdx is the component, rcx the VM context)
+// MHWilds get_Started: cmp byte ptr [rdx+X],0; sete al; get_Enabled: mov al,[rdx+X]; ret (rdx is the component, rcx the VM context)
+// RE4R    get_Started: xor eax,eax; cmp byte ptr [rdx+X],al; sete al; get_Enabled: movzx eax,byte ptr [rdx+X]; ret
 void read_behavior_getters(uintptr_t started, uintptr_t enabled, int32_t& start_off, int32_t& enabled_off) {
     __try {
-        if (in_image(started, 8)) {
+        if (in_image(started, 9)) {
             const auto p = (const uint8_t*)started;
             if (p[0] == 0x80 && p[1] == 0x7A && p[3] == 0x00 && p[4] == 0x0F && p[5] == 0x94 && p[6] == 0xC0) start_off = p[2];
+            if (p[0] == 0x33 && p[1] == 0xC0 && p[2] == 0x38 && p[3] == 0x42 && p[5] == 0x0F && p[6] == 0x94 && p[7] == 0xC0) start_off = p[4];
         }
-        if (in_image(enabled, 4)) {
+        if (in_image(enabled, 5)) {
             const auto p = (const uint8_t*)enabled;
             if (p[0] == 0x8A && p[1] == 0x42 && p[3] == 0xC3) enabled_off = p[2];
+            if (p[0] == 0x0F && p[1] == 0xB6 && p[2] == 0x42 && p[4] == 0xC3) enabled_off = p[3];
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+}
+
+// RE4R: the comparison loop leaves through "je rel32" when the name is "awake", and the awake flag check is the first instruction at its target
+int32_t awake_flag_after(uintptr_t at) {
+    for (size_t i = 0; i + 6 <= 0x60; ++i) {
+        const auto p = (const uint8_t*)at + i;
+        if (p[0] != 0x0F || p[1] != 0x84) continue;
+        const auto t = (uintptr_t)(p + 6) + *(const int32_t*)(p + 2);
+        if (in_image(t, 4)) {
+            if (const auto off = cmp_byte_zero_disp(t, 1); off >= 0) return off;
+        }
+    }
+    return cmp_byte_zero_disp(at, 0x40);
 }
 
 // Number of functions referencing L"awake" within the first 0x108 bytes of the vtable; slot is the offset of the (last) slot holding one, awake the offset of the flag it checks afterwards
@@ -6965,7 +7005,7 @@ int32_t scan_vtable_awake(uintptr_t vt, int32_t& slot, int32_t& awake) {
             if (at == 0) continue;
             ++hits;
             slot = off;
-            awake = cmp_byte_zero_disp(at, 0x40);
+            awake = awake_flag_after(at);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         hits = -1;
@@ -6996,10 +7036,8 @@ ComponentFlags locate_component_flags(const std::vector<uintptr_t>& behaviors) {
         if (vtables.size() >= 16 || !safe_read_ptr(c, vt) || vt == 0 || !vtables.insert(vt).second || !vq_readable(vt, 0x108)) continue;
         int32_t slot = -1, awake = -1;
         const auto hits = scan_vtable_awake(vt, slot, awake);
-        if (hits != 1 || awake < 0) {
-            f.error = "functions referencing \"awake\" in behavior component vtables: " + std::to_string(hits) + (hits == 1 ? ", and it does not check the awake flag" : "");
-            return f;
-        }
+        // RE4R has native behavior types that override the message function; only the common one is used, and the flags are checked against 512 components afterwards
+        if (hits != 1 || awake < 0) continue;
         if (agreed > 0 && (slot != f.message || awake != f.awake)) {
             f.error = "message virtual function or awake flag differs between behavior components";
             return f;
@@ -7008,7 +7046,7 @@ ComponentFlags locate_component_flags(const std::vector<uintptr_t>& behaviors) {
         f.awake = awake;
         ++agreed;
     }
-    if (agreed < 2) f.error = "only " + std::to_string(agreed) + " behavior component vtables in the scene could be checked";
+    if (agreed < 1) f.error = "only " + std::to_string(agreed) + " behavior component vtables in the scene could be checked";
     return f;
 }
 }
@@ -7294,9 +7332,34 @@ LayoutReport PrefabLive::check_layout() {
                                                hx(cf.awake) + ", sampled " + std::to_string(sampled) + ")"
                                          : "FAILED: " + join(fp)));
 
+    // (6) PrefabResource content: data pointer and size, and the dependency array (every element is a resource in its own right)
+    uint32_t pfbs = 0, pfb_bad = 0;
+    for (const auto& e : ResourceCache::list(L".pfb", 256)) {
+        if (!e.ready) continue;
+        ++pfbs;
+        uintptr_t data = 0, size = 0, head = 0, off = 0, magic = 0, deps = 0, meta = 0;
+        bool ok = safe_read_ptr(e.resource + PREFAB_RES_DATA, data) && safe_read_ptr(e.resource + PREFAB_RES_SIZE, size) && size >= 0x40 && size < 0x10000000 &&
+                  vq_readable(data, 0x40) && safe_read_ptr(data, head) && (uint32_t)head == PFB_MAGIC && safe_read_ptr(data + PFB_RSZ_OFFSET, off) &&
+                  off + 0x30 <= size && vq_readable(data + off, 8) && safe_read_ptr(data + off, magic) && (uint32_t)magic == RSZ_MAGIC &&
+                  safe_read_ptr(e.resource + PREFAB_DEPS, deps) && safe_read_ptr(e.resource + PREFAB_DEPS + 8, meta);
+        // Resource count in the file header (+0x08) equals the dependency count
+        uintptr_t counts = 0;
+        ok = ok && safe_read_ptr(data + 8, counts) && (uint32_t)counts == (uint32_t)meta && (uint32_t)meta <= (uint32_t)(meta >> 32);
+        for (uint32_t i = 0; ok && i < (uint32_t)meta && i < 64; ++i) {
+            uintptr_t d = 0;
+            ResourceEntry de{};
+            ok = vq_readable(deps + 8ull * i, 8) && safe_read_ptr(deps + 8ull * i, d) && (d == 0 || ResourceCache::read_entry(d, de));
+        }
+        if (!ok) ++pfb_bad;
+    }
+    if (pfbs < 8) enough = false;
+    g_prefab_layout_ok = pfbs >= 8 && pfb_bad == 0;
+    r.lines.push_back(std::string{"Prefab resources: "} + (g_prefab_layout_ok ? "passed" : "FAILED") + " (sampled " + std::to_string(pfbs) +
+                      (pfb_bad > 0 ? ", mismatched " + std::to_string(pfb_bad) : std::string{}) + ")");
+
     r.conclusive = enough;
     // With too few samples stay disabled and wait for the caller to retry
-    g_components_layout_ok = enough && r.components && r.type_info && r.component_flags;
+    g_components_layout_ok = enough && r.components && r.type_info && r.component_flags && g_prefab_layout_ok;
     g_tdb_impl_layout_ok = r.tdb_impl;
     return r;
 }
