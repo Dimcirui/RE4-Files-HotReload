@@ -2248,6 +2248,54 @@ bool motbank_lists(uintptr_t motbank, uintptr_t& lists, uint32_t& count) {
     return false;
 }
 
+// Config table of a loaded RE4R .gpuc: resource +0x50 -> file ('GCLO', offsets turned into pointers), config count +0x28, config table pointer +0xD8, 0x40 bytes per config
+constexpr uintptr_t GPUC_CONFIG_SIZE = 0x40;
+bool gpuc_configs(uintptr_t res, uintptr_t& table, uint32_t& count) {
+    constexpr uint32_t GCLO = 0x4F4C4347;
+    uintptr_t file = 0;
+    uint32_t magic = 0;
+    return safe_read_ptr(res + 0x50, file) && file >= 0x10000 && read_u32(file, magic) && magic == GCLO && read_u32(file + 0x28, count) && count > 0 && count <= 256 &&
+           safe_read_ptr(file + 0xD8, table) && table >= 0x10000 && vq_readable(table, count * GPUC_CONFIG_SIZE);
+}
+
+// GpuCloth copies the file's configs into its own Config objects only when it is created; swapping the resource keeps the old values.
+// Writes the fields that differ between the two files, so values the game changed at runtime stay
+void update_gpuc_configs(API::ManagedObject* cloth, uintptr_t old_res, uintptr_t new_res) {
+    static constexpr std::pair<uintptr_t, const char*> FIELDS[] = {{0x24, "VelocityDamping"},    {0x28, "BlendAmountTranslation"}, {0x2C, "BlendAmountRotation"},
+                                                                   {0x30, "SimulationStrength"}, {0x34, "BlendWeight"},            {0x38, "GravityFactor"}};
+    const auto& api = API::get();
+    const auto vm = api->get_vm_context();
+    static const auto count_m = api->tdb()->find_method("via.dynamics.GpuCloth", "getConfigsCount");
+    static const auto item_m = api->tdb()->find_method("via.dynamics.GpuCloth", "getConfigs(System.Int32)");
+    static const auto config_t = api->tdb()->find_type("via.dynamics.GpuCloth.Config");
+    uintptr_t old_table = 0, new_table = 0;
+    uint32_t old_count = 0, new_count = 0;
+    if (!count_m || !item_m || !config_t || !gpuc_configs(old_res, old_table, old_count) || !gpuc_configs(new_res, new_table, new_count)) {
+        log("  Cloth configs could not be read; config changes apply after the character is loaded again");
+        return;
+    }
+    if (old_count != new_count || count_m->invoke(cloth, std::vector<void*>{}).dword != new_count) {
+        log("  Number of cloth configs changed; config changes apply after the character is loaded again");
+        return;
+    }
+    uint32_t written = 0;
+    for (uint32_t i = 0; i < new_count; ++i) {
+        const auto r = item_m->invoke(cloth, {(void*)(uintptr_t)i});
+        auto config = r.exception_thrown ? nullptr : (API::ManagedObject*)r.ptr;
+        if (config == nullptr) continue;
+        for (const auto& [off, name] : FIELDS) {
+            const auto before = *(const float*)(old_table + i * GPUC_CONFIG_SIZE + off);
+            const auto after = *(const float*)(new_table + i * GPUC_CONFIG_SIZE + off);
+            if (before == after) continue;
+            const auto set = config_t->find_method(std::string{"set_"} + name);
+            if (set == nullptr) continue;
+            set->call<void>(vm, config, after);
+            ++written;
+        }
+    }
+    if (written > 0) log("  Cloth configs: %u changed values written", written);
+}
+
 // Properties holding some resource type: on the type, get_X() returns that resource's holder (or a base class, e.g. SkeletonResourceHolder for FbxSkeletonResourceHolder)
 // and there is a set_X(same type); collected from the type database on first use. When the property's type is a component, scene components are queried directly; when it is not (JointConstraintsLayer,
 // DynamicMotionBank, etc.), it is enumerated through a component method getX(integer) returning it together with getXCount() (JointConstraints.getLayer/getLayerCount,
@@ -2394,6 +2442,7 @@ uint32_t HotReload::refresh_components(const Job& j) {
     const bool clsp = type == "via.character.CollisionShapePresetResource";
     const bool motlist = type == "via.motion.MotionListResource";
     const bool by_property = holder_property_type(type);
+    const bool gpuc = type == "via.dynamics.GpuCloth2Resource" || type == "via.dynamics.GpuClothResource";
     if (!chain && !re4_chain && !clsp && !motlist && !by_property) return 0;
     const auto& api = API::get();
     const auto tdb = api->tdb();
@@ -2497,11 +2546,16 @@ uint32_t HotReload::refresh_components(const Job& j) {
                 }
             }
             for (auto o : owners) {
-                if (!matches(holder_resource(p.get->invoke(o, no_args)))) continue;
+                const auto used = holder_resource(p.get->invoke(o, no_args));
+                if (!matches(used)) continue;
+                // The setter may drop the last reference to the old cloth file, which update_gpuc_configs still reads
+                if (gpuc) res_api->add_ref((REFrameworkResourceHandle)used);
                 if (auto h = new_holder(); h && !p.set->invoke(o, {h}).exception_thrown) {
+                    if (gpuc) update_gpuc_configs(o, used, j.new_res);
                     ++refreshed;
                     ++by_owner[p.owner];
                 }
+                if (gpuc) release_resource(used);
             }
         }
         static std::string names{};
