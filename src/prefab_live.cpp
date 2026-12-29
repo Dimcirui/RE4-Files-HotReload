@@ -7019,7 +7019,7 @@ int32_t awake_flag_after(uintptr_t at) {
         if (p[0] != 0x0F || p[1] != 0x84) continue;
         const auto t = (uintptr_t)(p + 6) + *(const int32_t*)(p + 2);
         if (in_image(t, 4)) {
-            if (const auto off = cmp_byte_zero_disp(t, 1); off >= 0) return off;
+            if (const auto off = cmp_byte_zero_disp(t, 4); off >= 0) return off;
         }
     }
     return cmp_byte_zero_disp(at, 0x40);
