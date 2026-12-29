@@ -289,6 +289,17 @@ private:
     };
     std::vector<SkeletonCheck> m_skeleton_checks{};
     void check_skeletons();
+    // GPU cloth components switched off because the bones of the mesh on the same object changed (see pair_cloth); one reference held each
+    struct ClothOff {
+        reframework::API::ManagedObject* cloth{};
+        uint64_t signature{}; // Bone table its .gpuc was made for
+        uint64_t enable_at{}; // Frame to switch it on again; 0: not planned
+    };
+    std::vector<ClothOff> m_cloth_off{};
+    std::unordered_map<reframework::API::ManagedObject*, uint64_t> m_cloth_reloaded{}; // Component -> time its .gpuc was last reloaded (GetTickCount64)
+    uint32_t pair_cloth(reframework::API::ManagedObject* go, uintptr_t old_res, uintptr_t new_res);
+    void cloth_reloaded(reframework::API::ManagedObject* cloth);
+    void update_cloth();
     // Contents of .user files in natives read in the background at startup (natives-relative path, content), merged into m_file_snapshot on the main thread once read
     std::future<std::vector<std::pair<std::wstring, std::vector<uint8_t>>>> m_user_snapshot_future{};
     void merge_user_snapshot();

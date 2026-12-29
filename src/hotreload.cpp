@@ -2001,6 +2001,137 @@ static bool is_effect_mesh(API::ManagedObject* mesh) {
     return pgo != nullptr && get_component->call<API::ManagedObject*>(vm, pgo, player_type) != nullptr;
 }
 
+// ---- GPU cloth on a switched mesh ----
+// A .gpuc refers to the bones it drives by their numbers in the bone table of the mesh it was made for, and the simulation writes those bones' matrices in video memory. On a mesh with
+// another bone table it writes matrices of other bones, also those of other parts of the character (measured 2026-12-29, one cloth mod switched to another mod: face, hair, upper body
+// or an arm explodes at random while every joint read on the CPU is correct; switching the component off restores the picture at once)
+namespace {
+bool safe_read_bytes(uintptr_t addr, void* out, size_t size); // Defined with the skeleton update below
+
+constexpr const char* k_cloth_types[] = {"via.dynamics.GpuCloth", "via.dynamics.GpuCloth2"};
+constexpr uint64_t CLOTH_ENABLE_DELAY = 10;     // Frames: the joints of the new mesh are built in the frame after the switch
+constexpr uint64_t CLOTH_PAIR_MS = 10000;       // A .gpuc reloaded this long before the mesh belongs to it (both exported or installed together)
+
+// File of a loaded .mesh: resource +0x168 (RE4R), checked by its magic
+uintptr_t mesh_file(uintptr_t res) {
+    constexpr uintptr_t MESH_DATA = 0x168;
+    constexpr uint32_t MESH = 0x4853454D;
+    uintptr_t file = 0;
+    uint32_t magic = 0;
+    return safe_read_ptr(res + MESH_DATA, file) && file >= 0x10000 && read_u32(file, magic) && magic == MESH ? file : 0;
+}
+
+// Hash of the bone table of a mesh: number of bones, parents and the list of weighted bones; 0 if it cannot be read.
+// File +0x68 -> bone count, weighted bone count, +0x10 -> bones (16 bytes each, parent number at +2), +0x30 weighted bone list (u16)
+uint64_t mesh_bone_signature(uintptr_t res) {
+    const auto file = mesh_file(res);
+    uintptr_t table = 0, bones = 0;
+    uint32_t count = 0, weighted = 0;
+    if (file == 0 || !safe_read_ptr(file + 0x68, table) || table < 0x10000 || !read_u32(table, count) || !read_u32(table + 4, weighted) || count == 0 || count > 4096 ||
+        weighted > 4096 || !safe_read_ptr(table + 0x10, bones) || bones < 0x10000) {
+        return 0;
+    }
+    std::vector<uint8_t> data((size_t)count * 16);
+    std::vector<uint8_t> list((size_t)weighted * 2);
+    if (!safe_read_bytes(bones, data.data(), data.size()) || (!list.empty() && !safe_read_bytes(table + 0x30, list.data(), list.size()))) return 0;
+    uint64_t h = 14695981039346656037ull;
+    const auto add = [&](uint8_t b) { h = (h ^ b) * 1099511628211ull; };
+    for (uint32_t i = 0; i < count; ++i) {
+        add(data[i * 16 + 2]);
+        add(data[i * 16 + 3]);
+    }
+    for (const auto b : list) add(b);
+    for (int i = 0; i < 4; ++i) {
+        add((uint8_t)(count >> (8 * i)));
+        add((uint8_t)(weighted >> (8 * i)));
+    }
+    return h != 0 ? h : 1;
+}
+
+bool cloth_enabled(API::ManagedObject* cloth) {
+    static const auto get = API::get()->tdb()->find_method("via.dynamics.GpuCloth", "get_Enabled");
+    return get != nullptr && (get->invoke(cloth, std::vector<void*>{}).byte & 1) != 0;
+}
+
+void set_cloth_enabled(API::ManagedObject* cloth, bool on) {
+    static const auto set = API::get()->tdb()->find_method("via.dynamics.GpuCloth", "set_Enabled");
+    if (set != nullptr) set->invoke(cloth, {(void*)(uintptr_t)(on ? 1 : 0)});
+}
+} // namespace
+
+// Returns the number of cloth components switched off. go had its mesh switched from old_res to new_res
+uint32_t HotReload::pair_cloth(API::ManagedObject* go, uintptr_t old_res, uintptr_t new_res) {
+    const auto& api = API::get();
+    static const auto get_component = api->tdb()->find_method("via.GameObject", "getComponent(System.Type)");
+    if (get_component == nullptr) return 0;
+    uint32_t off = 0;
+    for (const auto name : k_cloth_types) {
+        const auto t = api->typeof(name);
+        const auto cloth = t ? get_component->call<API::ManagedObject*>(api->get_vm_context(), go, t) : nullptr;
+        if (cloth == nullptr) continue;
+        const auto was = mesh_bone_signature(old_res), now = mesh_bone_signature(new_res);
+        if (was == 0 || now == 0) continue;
+        const auto it = std::find_if(m_cloth_off.begin(), m_cloth_off.end(), [&](const ClothOff& c) { return c.cloth == cloth; });
+        if (it != m_cloth_off.end()) {
+            it->enable_at = now == it->signature ? m_frame + CLOTH_ENABLE_DELAY : 0;
+            continue;
+        }
+        if (was == now || !cloth_enabled(cloth)) continue;
+        cloth->add_ref();
+        set_cloth_enabled(cloth, false);
+        const auto set_at = m_cloth_reloaded.find(cloth);
+        const bool paired = set_at != m_cloth_reloaded.end() && GetTickCount64() - set_at->second < CLOTH_PAIR_MS;
+        m_cloth_off.push_back({cloth, paired ? now : was, paired ? m_frame + CLOTH_ENABLE_DELAY : 0});
+        if (!paired) ++off;
+    }
+    return off;
+}
+
+// A cloth component got a reloaded .gpuc: it is taken as made for the mesh in use
+void HotReload::cloth_reloaded(API::ManagedObject* cloth) {
+    m_cloth_reloaded[cloth] = GetTickCount64();
+    for (auto& c : m_cloth_off) {
+        if (c.cloth == cloth) c.enable_at = m_frame + CLOTH_ENABLE_DELAY;
+    }
+}
+
+void HotReload::update_cloth() {
+    if (m_cloth_off.empty()) return;
+    const bool sweep = m_frame % 600 == 0;
+    if (!sweep && std::none_of(m_cloth_off.begin(), m_cloth_off.end(), [&](const ClothOff& c) { return c.enable_at != 0 && c.enable_at <= m_frame; })) return;
+    // Components of characters that no longer exist (save loaded) are only released
+    const auto& api = API::get();
+    const auto vm = api->get_vm_context();
+    static const auto get_scene = api->tdb()->find_method("via.SceneManager", "get_CurrentScene");
+    static const auto find_components = api->tdb()->find_method("via.Scene", "findComponents(System.Type)");
+    const auto scene = get_scene ? get_scene->call<API::ManagedObject*>(vm, api->get_native_singleton("via.SceneManager")) : nullptr;
+    if (scene == nullptr || find_components == nullptr) return;
+    std::unordered_set<API::ManagedObject*> alive{};
+    for (const auto name : k_cloth_types) {
+        const auto t = api->typeof(name);
+        const auto arr = t ? find_components->call<API::ManagedObject*>(vm, scene, t) : nullptr;
+        const auto count = array_count(arr);
+        for (uint32_t i = 0; i < count; ++i) alive.insert(*(API::ManagedObject**)((uintptr_t)arr + ARRAY_DATA + 8ull * i));
+    }
+    uint32_t on = 0;
+    for (size_t i = 0; i < m_cloth_off.size();) {
+        const auto c = m_cloth_off[i];
+        const bool gone = !alive.contains(c.cloth);
+        if (!gone && (c.enable_at == 0 || c.enable_at > m_frame)) {
+            ++i;
+            continue;
+        }
+        if (!gone) {
+            set_cloth_enabled(c.cloth, true);
+            ++on;
+        }
+        c.cloth->release();
+        m_cloth_off.erase(m_cloth_off.begin() + i);
+    }
+    std::erase_if(m_cloth_reloaded, [&](const auto& c) { return !alive.contains(c.first); });
+    if (on > 0) log("GPU cloth switched on again: %u", on);
+}
+
 uintptr_t HotReload::refresh_meshes(const std::wstring& path, uintptr_t new_res, const TypeHandler& handler) {
     const auto& api = API::get();
     const auto tdb = api->tdb();
@@ -2025,7 +2156,7 @@ uintptr_t HotReload::refresh_meshes(const std::wstring& path, uintptr_t new_res,
     static const auto material_slot = resource_slot_offset(mm.get_material);
     const auto slot = is_mesh ? mesh_slot : material_slot;
     const auto count = array_count((API::ManagedObject*)arr);
-    uint32_t refreshed = 0, kept_enable = 0, kept_parts = 0, kept_vars = 0, kept_tex = 0, unparsed = 0, effect_meshes = 0, skinned = 0;
+    uint32_t refreshed = 0, kept_enable = 0, kept_parts = 0, kept_vars = 0, kept_tex = 0, unparsed = 0, effect_meshes = 0, skinned = 0, cloth_off = 0;
     std::vector<std::wstring> kept_names{};
     std::unordered_set<API::ManagedObject*> touched_gos{}; // Objects whose meshes had their mesh/material swapped
     // Read each resource's path and parse its raw data only once
@@ -2112,6 +2243,7 @@ uintptr_t HotReload::refresh_meshes(const std::wstring& path, uintptr_t new_res,
             static const auto get_go = tdb->find_method("via.Component", "get_GameObject");
             const auto go = get_go ? get_go->call<API::ManagedObject*>(vm, mesh) : nullptr;
             if (go != nullptr) touched_gos.insert(go);
+            if (is_mesh && go != nullptr) cloth_off += pair_cloth(go, res, new_res);
             // RE4R: a skinned mesh is drawn through the via.render.ComputeSkinning on the same object, which keeps its own mesh resource;
             // it must get the new mesh in the same frame as setMesh
             if (is_mesh && go != nullptr) {
@@ -2201,6 +2333,10 @@ uintptr_t HotReload::refresh_meshes(const std::wstring& path, uintptr_t new_res,
             if (get_component == nullptr || request == nullptr || controller_type == nullptr) break;
             if (const auto c = get_component->call<API::ManagedObject*>(vm, go, controller_type)) request->invoke(c, std::vector<void*>{});
         }
+    }
+    if (cloth_off > 0) {
+        log("  GPU cloth switched off on %u of them: the bones of the new mesh differ from those its .gpuc was made for; it is switched on again when a matching .gpuc or mesh is loaded, or load a save",
+            cloth_off);
     }
     if (refreshed > 0) {
         std::string extra{};
@@ -2619,7 +2755,10 @@ uint32_t HotReload::refresh_components(const Job& j) {
                 const bool sfur = p.owner == "via.render.ShellFurMesh";
                 if (gpuc || sfur) res_api->add_ref((REFrameworkResourceHandle)used);
                 if (auto h = new_holder(); h && !p.set->invoke(o, {h}).exception_thrown) {
-                    if (gpuc) update_gpuc_configs(o, used, j.new_res);
+                    if (gpuc) {
+                        update_gpuc_configs(o, used, j.new_res);
+                        cloth_reloaded(o);
+                    }
                     if (sfur) update_sfur_params(o, used, j.new_res);
                     ++refreshed;
                     ++by_owner[p.owner];
@@ -3619,6 +3758,8 @@ bool HotReload::complete_scan(PendingScan& scan) {
 }
 
 void HotReload::shutdown() {
+    for (const auto& c : m_cloth_off) c.cloth->release();
+    m_cloth_off.clear();
     m_ref_index.stop();
     PrefabLive::uninstall_tracking();
     if (m_watcher) m_watcher->stop();
@@ -3726,6 +3867,13 @@ void HotReload::frame_body() {
     if (m_layout_pending && m_frame % 120 == 1) check_layouts();
     if (m_failed) return;
     release_deferred(false);
+    if (!m_cloth_off.empty()) {
+        auto run = [&] { update_cloth(); };
+        if (const auto code = seh_call(run); code != 0) {
+            log("Error while switching GPU cloth on again (exception 0x%08lX), skipped", code);
+            m_cloth_off.clear();
+        }
+    }
     if (m_frame % 60 == 0) reap_retired();
     PrefabLive::update();
     diagnose_loading(m_frame);
