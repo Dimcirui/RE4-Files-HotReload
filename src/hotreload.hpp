@@ -108,6 +108,7 @@ private:
         std::unordered_set<std::wstring> deps;
     };
     std::unordered_map<std::wstring, DepWait> m_dep_waiting{};
+    std::unordered_map<std::wstring, uintptr_t> m_deleted{};    // Files deleted while the game runs: path -> resource cached at that time (0 if none)
     std::unordered_map<std::wstring, uint32_t> m_dep_retries{}; // Consecutive retries while the dependency files exist but are still incomplete
     bool dep_file_exists(const std::wstring& res_path) const;
     void on_dependency_saved(const std::wstring& res_path);

@@ -386,6 +386,11 @@ static bool loose_stats(const std::wstring& rel, uint32_t& loose, uint32_t& forc
 }
 
 void HotReload::collect_changes() {
+    for (const auto& rel : m_watcher->take_removed()) {
+        std::wstring res_path{};
+        const TypeHandler* handler{};
+        if (map_file(rel, res_path, handler)) m_deleted.try_emplace(ResourceCache::normalize(res_path), ResourceCache::find(res_path));
+    }
     for (const auto& rel : m_watcher->poll(m_cfg.debounce_ms)) {
         m_ref_index.on_changed(rel);
         force_loose(rel);
@@ -659,6 +664,15 @@ bool HotReload::start_job(Job& job) {
     const auto path = narrow(job.path);
 
     const auto key = ResourceCache::normalize(job.path);
+    // The file was deleted (mod removed) and the resource loaded from it is still in use: loading the path now would read the game's own file from the pak and mix it with the
+    // rest of the mod, e.g. the original mdf2 on a mod mesh shows a checkerboard. The path can be reloaded again once the file is back or the game has loaded another version
+    if (const auto it = m_deleted.find(key); it != m_deleted.end()) {
+        if (natives_file(job.path).empty() && ResourceCache::find(job.path) == it->second) {
+            log("%s: the file was deleted, the loaded version stays in use until a save is loaded", path.c_str());
+            return false;
+        }
+        m_deleted.erase(it);
+    }
     bool from_orphan = false;
     if (m_old_prefetch != nullptr) {
         // If not found, look it up again as usual (jobs added mid-loop, files not loaded)
@@ -787,6 +801,7 @@ bool HotReload::start_job(Job& job) {
 }
 
 void HotReload::commit_new(Job& j) {
+    if (const auto it = m_deleted.find(ResourceCache::normalize(j.path)); it != m_deleted.end() && it->second == j.old_res) it->second = j.new_res;
     if (!j.old_in_cache) return;
     // .user: the cache keeps pointing to the old resource until finish_cached knows whether the file changes were written into the data in use. On success the new resource is dropped,
     // so the game must never get it: anything taken from it in the meantime (e.g. a preview hunter's HairAdjustController._AdjustList) would point to a root object freed with it

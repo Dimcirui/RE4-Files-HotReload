@@ -21,6 +21,8 @@ public:
 
     // Returns files whose last write is older than debounce_ms (paths relative to dir, '/'-separated)
     std::vector<std::wstring> poll(uint32_t debounce_ms);
+    // Files deleted, moved or renamed away since the last call (same path form)
+    std::vector<std::wstring> take_removed();
 
 private:
     void run();
@@ -38,6 +40,7 @@ private:
         uint64_t write_time{};
     };
     std::unordered_map<std::wstring, Pending> m_pending{};
+    std::vector<std::wstring> m_removed{};
 };
 
 }

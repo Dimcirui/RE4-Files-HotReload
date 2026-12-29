@@ -2,6 +2,8 @@
 
 #include "file_watcher.hpp"
 
+#include <utility>
+
 namespace hr {
 
 FileWatcher::~FileWatcher() {
@@ -37,14 +39,17 @@ void FileWatcher::stop() {
 }
 
 void FileWatcher::run() {
-    alignas(DWORD) static thread_local BYTE buffer[64 * 1024];
+    // Installing or removing a whole mod produces hundreds of events at once; a full buffer drops the batch
+    std::vector<DWORD> storage(1024 * 1024 / sizeof(DWORD));
+    const auto buffer = (BYTE*)storage.data();
+    const auto buffer_size = (DWORD)(storage.size() * sizeof(DWORD));
     OVERLAPPED ov{};
     ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     const DWORD filter = FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE;
 
     while (true) {
         ResetEvent(ov.hEvent);
-        if (!ReadDirectoryChangesW(m_handle, buffer, sizeof(buffer), TRUE, filter, nullptr, &ov, nullptr)) {
+        if (!ReadDirectoryChangesW(m_handle, buffer, buffer_size, TRUE, filter, nullptr, &ov, nullptr)) {
             break;
         }
         HANDLE waits[2] = {ov.hEvent, m_stop_event};
@@ -78,11 +83,23 @@ void FileWatcher::run() {
                     p.write_time = ((uint64_t)fad.ftLastWriteTime.dwHighDateTime << 32) | fad.ftLastWriteTime.dwLowDateTime;
                 }
             }
+            if (info->Action == FILE_ACTION_REMOVED || info->Action == FILE_ACTION_RENAMED_OLD_NAME) {
+                std::wstring name(info->FileName, info->FileNameLength / sizeof(wchar_t));
+                for (auto& c : name) {
+                    if (c == L'\\') c = L'/';
+                }
+                m_removed.push_back(std::move(name));
+            }
             if (info->NextEntryOffset == 0) break;
             info = (FILE_NOTIFY_INFORMATION*)((BYTE*)info + info->NextEntryOffset);
         }
     }
     CloseHandle(ov.hEvent);
+}
+
+std::vector<std::wstring> FileWatcher::take_removed() {
+    std::scoped_lock _{m_mtx};
+    return std::exchange(m_removed, {});
 }
 
 std::vector<std::wstring> FileWatcher::poll(uint32_t debounce_ms) {
