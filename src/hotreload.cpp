@@ -2296,6 +2296,56 @@ void update_gpuc_configs(API::ManagedObject* cloth, uintptr_t old_res, uintptr_t
     if (written > 0) log("  Cloth configs: %u changed values written", written);
 }
 
+// Parameter table of a loaded RE4R .sfur: resource +0x50 -> entries, count +0x58, 0x68 bytes per entry (one per material, starting with the material name)
+constexpr uintptr_t SFUR_PARAM_SIZE = 0x68;
+bool sfur_params(uintptr_t res, uintptr_t& table, uint32_t& count) {
+    return safe_read_ptr(res + 0x50, table) && table >= 0x10000 && (table & 7) == 0 && read_u32(res + 0x58, count) && count > 0 && count <= 64 &&
+           vq_readable(table, count * SFUR_PARAM_SIZE);
+}
+
+// A ShellFurMesh created from a pfb carries its own copy of the parameters, which the engine uses instead of the ones in the sfur.
+// Writes the fields that differ between the two files; components without own parameters read the sfur directly
+void update_sfur_params(API::ManagedObject* fur, uintptr_t old_res, uintptr_t new_res) {
+    static constexpr std::pair<uintptr_t, const char*> FLOATS[] = {
+        {0x3C, "ShellHeight"},           {0x40, "BendRate"},          {0x44, "BendRootRate"}, {0x48, "NormalTransformRate"}, {0x4C, "Stiffness"},
+        {0x50, "StiffnessDistribution"}, {0x54, "SpringCoefficient"}, {0x58, "Dumping"},      {0x5C, "GravityForceScale"},   {0x60, "DirectWindForceScale"}};
+    static constexpr std::pair<uintptr_t, const char*> BOOLS[] = {{0x28, "ShellBottomSave"}, {0x64, "Disable"}};
+    constexpr uintptr_t SHELL_COUNT = 0x20;
+    const auto& api = API::get();
+    const auto vm = api->get_vm_context();
+    static const auto count_m = api->tdb()->find_method("via.render.ShellFurMesh", "getFurParametersCount");
+    static const auto item_m = api->tdb()->find_method("via.render.ShellFurMesh", "getFurParameters(System.UInt32)");
+    static const auto param_t = api->tdb()->find_type("via.render.ShellFurParam");
+    if (!count_m || !item_m || !param_t) return;
+    const auto n = count_m->invoke(fur, std::vector<void*>{}).dword;
+    if (n == 0) return;
+    uintptr_t old_table = 0, new_table = 0;
+    uint32_t old_count = 0, new_count = 0;
+    if (!sfur_params(old_res, old_table, old_count) || !sfur_params(new_res, new_table, new_count) || old_count != new_count || n != new_count) {
+        log("  Fur parameters of the component not updated: the number of materials differs or the file could not be read. The pfb has its own copy of them");
+        return;
+    }
+    uint32_t written = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto r = item_m->invoke(fur, {(void*)(uintptr_t)i});
+        auto param = r.exception_thrown ? nullptr : (API::ManagedObject*)r.ptr;
+        if (param == nullptr) continue;
+        const auto before = old_table + i * SFUR_PARAM_SIZE, after = new_table + i * SFUR_PARAM_SIZE;
+        const auto write = [&]<typename T>(uintptr_t off, const char* name) {
+            const auto value = *(const T*)(after + off);
+            if (*(const T*)(before + off) == value) return;
+            const auto set = param_t->find_method(std::string{"set_"} + name);
+            if (set == nullptr) return;
+            set->call<void>(vm, param, value);
+            ++written;
+        };
+        write.operator()<uint32_t>(SHELL_COUNT, "ShellCount");
+        for (const auto& [off, name] : FLOATS) write.operator()<float>(off, name);
+        for (const auto& [off, name] : BOOLS) write.operator()<bool>(off, name);
+    }
+    if (written > 0) log("  Fur parameters: %u changed values written. The pfb has its own copy of them; change it there as well, or the old values return when the character is loaded again", written);
+}
+
 // Properties holding some resource type: on the type, get_X() returns that resource's holder (or a base class, e.g. SkeletonResourceHolder for FbxSkeletonResourceHolder)
 // and there is a set_X(same type); collected from the type database on first use. When the property's type is a component, scene components are queried directly; when it is not (JointConstraintsLayer,
 // DynamicMotionBank, etc.), it is enumerated through a component method getX(integer) returning it together with getXCount() (JointConstraints.getLayer/getLayerCount,
@@ -2548,14 +2598,16 @@ uint32_t HotReload::refresh_components(const Job& j) {
             for (auto o : owners) {
                 const auto used = holder_resource(p.get->invoke(o, no_args));
                 if (!matches(used)) continue;
-                // The setter may drop the last reference to the old cloth file, which update_gpuc_configs still reads
-                if (gpuc) res_api->add_ref((REFrameworkResourceHandle)used);
+                // The setter may drop the last reference to the old file, which the update functions still read
+                const bool sfur = p.owner == "via.render.ShellFurMesh";
+                if (gpuc || sfur) res_api->add_ref((REFrameworkResourceHandle)used);
                 if (auto h = new_holder(); h && !p.set->invoke(o, {h}).exception_thrown) {
                     if (gpuc) update_gpuc_configs(o, used, j.new_res);
+                    if (sfur) update_sfur_params(o, used, j.new_res);
                     ++refreshed;
                     ++by_owner[p.owner];
                 }
-                if (gpuc) release_resource(used);
+                if (gpuc || sfur) release_resource(used);
             }
         }
         static std::string names{};

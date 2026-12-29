@@ -13,7 +13,7 @@ Ported from [MHWS-Files-HotReload](https://github.com/AleksKavil/MHWS-Files-HotR
 | mesh, mdf2, tex, mmtr | Meshes and materials using them in the scene switch to the new file |
 | chain, jcns, gpuc | Physics chains, joint constraints and cloth using it switch to the new file |
 | motlist, motbank | Characters and weapons using it switch to the new file; motions use it from the next time they start |
-| rtex, sfur | Components using it switch to the new file |
+| rtex, sfur | Components using it switch to the new file. Fur parameters are also stored in the pfb: change them there too, or the old values return when the character is loaded again |
 | user | Fields changed in the file are written into the data the game is using |
 | skeleton | Same bone structure: new rotations, positions and scales apply immediately. Different structure: shared bones follow the new file, added bones appear after loading a save |
 
