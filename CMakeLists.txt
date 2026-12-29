@@ -34,3 +34,5 @@ endif()
 # The plugin relies on structured exception handling when touching game memory, which needs /EHa
 string(REPLACE "/EHsc" "/EHa" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
 target_compile_options(re4_hot_reload PRIVATE /W3 /wd4267 /utf-8)
+# Record only the file name of the PDB, not the build path
+target_link_options(re4_hot_reload PRIVATE /PDBALTPATH:%_PDB%)
