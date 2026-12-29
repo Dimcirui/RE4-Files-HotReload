@@ -15,10 +15,11 @@ Ported from [MHWS-Files-HotReload](https://github.com/AleksKavil/MHWS-Files-HotR
 | motlist, motbank | Characters and weapons using it switch to the new file; motions use it from the next time they start |
 | rtex, sfur | Components using it switch to the new file. Fur parameters are also stored in the pfb: change them there too, or the old values return when the character is loaded again |
 | efx, uvs | Effects using it switch to the new file, and the ones playing restart. A changed uvs reaches the effects whose efx is also under `natives` |
+| pfb | Changed values are written into the objects already in the scene, and added or removed components appear or disappear there. Values the file did not change keep what the game set. Objects created later use the new file |
 | user | Fields changed in the file are written into the data the game is using |
 | skeleton | Same bone structure: new rotations, positions and scales apply immediately. Different structure: shared bones follow the new file, added bones appear after loading a save |
 
-Other types, pfb included, need a game restart or loading a save.
+Other types need a game restart or loading a save.
 
 ## Installation
 
