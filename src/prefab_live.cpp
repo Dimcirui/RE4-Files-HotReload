@@ -6965,22 +6965,51 @@ struct ComponentFlags {
     std::string error;
 };
 
-// MHWilds get_Started: cmp byte ptr [rdx+X],0; sete al; get_Enabled: mov al,[rdx+X]; ret (rdx is the component, rcx the VM context)
-// RE4R    get_Started: xor eax,eax; cmp byte ptr [rdx+X],al; sete al; get_Enabled: movzx eax,byte ptr [rdx+X]; ret
-void read_behavior_getters(uintptr_t started, uintptr_t enabled, int32_t& start_off, int32_t& enabled_off) {
+// Offset read by a one-byte getter (rdx is the component, rcx the VM context); -1 when the code has another shape. zero: the getter returns "byte == 0".
+//   cmp byte ptr [rdx+X],0; sete/setne al; ret
+//   xor eax,eax; cmp byte ptr [rdx+X],al; sete/setne al; ret
+//   mov al,[rdx+X]; ret  or  movzx eax,byte ptr [rdx+X]; ret
+int32_t byte_getter_offset(uintptr_t fn, bool zero) {
     __try {
-        if (in_image(started, 9)) {
-            const auto p = (const uint8_t*)started;
-            if (p[0] == 0x80 && p[1] == 0x7A && p[3] == 0x00 && p[4] == 0x0F && p[5] == 0x94 && p[6] == 0xC0) start_off = p[2];
-            if (p[0] == 0x33 && p[1] == 0xC0 && p[2] == 0x38 && p[3] == 0x42 && p[5] == 0x0F && p[6] == 0x94 && p[7] == 0xC0) start_off = p[4];
-        }
-        if (in_image(enabled, 5)) {
-            const auto p = (const uint8_t*)enabled;
-            if (p[0] == 0x8A && p[1] == 0x42 && p[3] == 0xC3) enabled_off = p[2];
-            if (p[0] == 0x0F && p[1] == 0xB6 && p[2] == 0x42 && p[4] == 0xC3) enabled_off = p[3];
-        }
+        // Entry stubs: jmp rel32
+        for (int i = 0; i < 4 && in_image(fn, 9) && *(const uint8_t*)fn == 0xE9; ++i) fn += 5 + *(const int32_t*)(fn + 1);
+        if (!in_image(fn, 9)) return -1;
+        const auto p = (const uint8_t*)fn;
+        const uint8_t setcc = zero ? 0x94 : 0x95;
+        if (p[0] == 0x80 && p[1] == 0x7A && p[3] == 0x00 && p[4] == 0x0F && p[5] == setcc && p[6] == 0xC0 && p[7] == 0xC3) return p[2];
+        if (p[0] == 0x33 && p[1] == 0xC0 && p[2] == 0x38 && p[3] == 0x42 && p[5] == 0x0F && p[6] == setcc && p[7] == 0xC0 && p[8] == 0xC3) return p[4];
+        if (!zero && p[0] == 0x8A && p[1] == 0x42 && p[3] == 0xC3) return p[2];
+        if (!zero && p[0] == 0x0F && p[1] == 0xB6 && p[2] == 0x42 && p[4] == 0xC3) return p[3];
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+    return -1;
+}
+
+bool copy_code(uintptr_t at, uint8_t (&out)[12]) {
+    __try {
+        if (!in_image(at, sizeof(out))) return false;
+        memcpy(out, (const void*)at, sizeof(out));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Address and first bytes of a function, for the layout check message
+std::string describe_code(uintptr_t at) {
+    char text[64]{};
+    uint8_t code[12]{};
+    if (!copy_code(at, code)) {
+        snprintf(text, sizeof(text), "%llx (outside the exe)", (unsigned long long)at);
+        return text;
+    }
+    snprintf(text, sizeof(text), "+%llx:", (unsigned long long)(at - (uintptr_t)GetModuleHandleW(nullptr)));
+    std::string s = text;
+    for (const auto b : code) {
+        snprintf(text, sizeof(text), " %02x", b);
+        s += text;
+    }
+    return s;
 }
 
 // RE4R: the comparison loop leaves through "je rel32" when the name is "awake", and the awake flag check is the first instruction at its target
@@ -7014,7 +7043,7 @@ int32_t scan_vtable_awake(uintptr_t vt, int32_t& slot, int32_t& awake) {
 }
 
 // Offsets of the component message virtual function and behavior component flags (1.42.0.3: message +0x50, start +0x30, awake +0x31, Enabled +0x32):
-// - start, Enabled: native implementations of via.Behavior.get_Started / get_Enabled are cmp byte [rdx+X],0; sete al / mov al,[rdx+X]
+// - start, Enabled: native implementations of via.Behavior.get_Started / get_Enabled are one-byte reads (byte_getter_offset)
 // - message: the slot of the only function in a behavior component's vtable that references L"awake" (after comparing the message name with "awake" it checks the awake flag, then runs awake)
 // - awake: the first cmp byte [reg+X],0 after the "awake" reference in that function
 ComponentFlags locate_component_flags(const std::vector<uintptr_t>& behaviors) {
@@ -7024,9 +7053,11 @@ ComponentFlags locate_component_flags(const std::vector<uintptr_t>& behaviors) {
         const auto m = tdb->find_method("via.Behavior", name);
         return m != nullptr ? (uintptr_t)m->get_function_raw() : 0;
     };
-    read_behavior_getters(raw("get_Started"), raw("get_Enabled"), f.start, f.enabled);
+    const auto started = raw("get_Started"), enabled = raw("get_Enabled");
+    f.start = byte_getter_offset(started, true);
+    f.enabled = byte_getter_offset(enabled, false);
     if (f.start < 0 || f.enabled < 0) {
-        f.error = "machine code of get_Started / get_Enabled is not the expected byte read";
+        f.error = "machine code of get_Started / get_Enabled is not the expected byte read (" + describe_code(started) + "; " + describe_code(enabled) + ")";
         return f;
     }
     std::set<uintptr_t> vtables{};
